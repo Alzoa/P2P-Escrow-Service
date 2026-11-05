@@ -1,0 +1,3 @@
+DROP TABLE IF EXISTS  escrow.wallets;
+DROP TABLE IF EXISTS  escrow.users;
+DROP SCHEMA IF EXISTS escrow CASCADE;
