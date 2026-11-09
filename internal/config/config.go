@@ -4,7 +4,6 @@ import (
 	"log"
 	"os"
 	"time"
-
 	"github.com/ilyakaznacheev/cleanenv"
 )
 
@@ -26,7 +25,7 @@ type HTTPConfig struct {
 
 type PostgresConfig struct {
 	URL         string `env:"DB_URL" env-required:"true"`
-	MaxPoolSize int    `env:"PG_MAX_POOL_SIZE" env-default:"10"`
+	MaxPoolSize int32  `env:"PG_MAX_POOL_SIZE" env-default:"10"`
 }
 
 func MustLoad() *Config {
