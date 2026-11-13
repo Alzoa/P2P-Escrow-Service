@@ -1,11 +1,10 @@
-package postgres
+package repository
 
 import (
 	"context"
 	"errors"
 	"escrow-service/internal/entity"
 	"fmt"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -50,7 +49,7 @@ func (r *UserRepo) GetByEmail(ctx context.Context, email string) (*entity.User, 
 }
 
 func (r *UserRepo) GetByID(ctx context.Context, id int64) (*entity.User, error) {
-	query := `SELECT id, userName, email, password_hash, created_at FROM escrow.users WHERE id = $1`
+	query := `SELECT id, userName, email, password_hash, created_at, updated_at FROM escrow.users WHERE id = $1`
 	u := &entity.User{}
 
 	if err := r.connPool.QueryRow(ctx, query, id).Scan(&u.ID, &u.UserName, &u.Email, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt); err != nil {
