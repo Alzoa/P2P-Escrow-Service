@@ -8,7 +8,7 @@ CREATE TABLE escrow.users
     email         VARCHAR(150) NOT NULL UNIQUE CHECK(char_length(email)    BETWEEN 5 AND 150),
     password_hash VARCHAR(255) NOT NULL,
     created_at    TIMESTAMPTZ  NOT NULL        DEFAULT now(),
-    updated_at    TIMESTAMPTZ NOT NULL         DEFAULT now()
+    updated_at    TIMESTAMPTZ  NOT NULL         DEFAULT now()
 );
 
 
@@ -23,6 +23,6 @@ CREATE TABLE escrow.wallets
     created_at      TIMESTAMPTZ    NOT NULL  DEFAULT now(),
     updated_at      TIMESTAMPTZ    NOT NULL  DEFAULT now(),
 
-    CONSTRAINT fk_user FOREIGN KEY (User_id) REFERENCES escrow.users(Id) ON DELETE CASCADE
+    CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES escrow.users(id) ON DELETE CASCADE
 
 );
