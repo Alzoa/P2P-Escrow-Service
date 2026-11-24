@@ -40,7 +40,7 @@ func (r *UserRepo) GetByEmail(ctx context.Context, email string) (*entity.User, 
 
 	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, email).Scan(&u.ID, &u.UserName, &u.Email, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrUserNotFound
+			return nil, fmt.Errorf("err: %w", ErrUserNotFound)
 		}
 		return nil, fmt.Errorf("get user by email: %w", err)
 
@@ -54,7 +54,7 @@ func (r *UserRepo) GetByID(ctx context.Context, id int64) (*entity.User, error) 
 
 	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, id).Scan(&u.ID, &u.UserName, &u.Email, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrUserNotFound
+			return nil, fmt.Errorf("err: %w", ErrUserNotFound)
 		}
 		return nil, fmt.Errorf("get user by id: %w", err)
 
