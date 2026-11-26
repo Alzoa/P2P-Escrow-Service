@@ -11,7 +11,7 @@ import (
 func main() {
 	ctx := context.Background()
 	cfg := config.MustLoad()
-	poolConn, err := postgres.NewPostgres(ctx, cfg.Postgres)
+	poolConn, err := postgres.NewPostgres(ctx, cfg.Postgres.URL, cfg.Postgres.MaxPoolSize)
 	if err != nil {
 		log.Fatalf("failed to init postgres: %v", err)
 	}

@@ -11,6 +11,7 @@ type Config struct {
 	App      AppConfig
 	HTTP     HTTPConfig
 	Postgres PostgresConfig
+	JWT		 JWTConfig
 }
 
 type AppConfig struct {
@@ -27,6 +28,13 @@ type PostgresConfig struct {
 	URL         string `env:"DB_URL" env-required:"true"`
 	MaxPoolSize int32  `env:"PG_MAX_POOL_SIZE" env-default:"10"`
 }
+
+type JWTConfig struct {
+	JWTKey 	  	string 			`env:"JWT_KEY" env-required:"true"`
+	AccessTTL 	time.Duration	`env:"ACCESS_TTL" env-default:"900s"`
+	RefreshTTL 	time.Duration 	`env:"REFRESH_TTL" env-default:"2160000s"`
+}
+
 
 func MustLoad() *Config {
 	var cfg Config
