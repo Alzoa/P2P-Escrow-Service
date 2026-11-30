@@ -1,0 +1,12 @@
+package entity
+
+import "errors"
+
+var (
+	ErrUserNotFound      = errors.New("user not found")
+	ErrUserAlreadyExists = errors.New("user already exists")
+	ErrWalletNotFound    = errors.New("wallet not found")
+	ErrInvalidInput      = errors.New("invalid input")
+	ErrInvalidLogin		 = errors.New("invalid login")
+	ErrInvalidTokenType  = errors.New("invalid token type")
+)

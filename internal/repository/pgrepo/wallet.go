@@ -10,8 +10,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var ErrWalletNotFound = errors.New("wallet not found")
-
 type WalletRepo struct {
 	connPool *pgxpool.Pool
 }
@@ -41,7 +39,7 @@ func (r *WalletRepo) GetByUserID(ctx context.Context, userID int64) (*entity.Wal
 
 	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, userID).Scan(&w.ID, &w.UserID, &w.Balance, &w.FrozenBalance, &w.Currency, &w.CreatedAt, &w.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrWalletNotFound
+			return nil, entity.ErrWalletNotFound
 		}
 		return nil, fmt.Errorf("get wallet by user_id: %w", err)
 	}
@@ -53,7 +51,7 @@ func (r *WalletRepo) GetByUserIDForUpdate(ctx context.Context, userID int64) (*e
 	w := &entity.Wallet{}
 	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, userID).Scan(&w.ID, &w.UserID, &w.Balance, &w.FrozenBalance, &w.Currency, &w.CreatedAt, &w.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrWalletNotFound
+			return nil, entity.ErrWalletNotFound
 		}
 		return nil, fmt.Errorf("get wallet by user_id for update: %w", err)
 	}
@@ -71,7 +69,7 @@ func (r *WalletRepo) Update(ctx context.Context, wallet *entity.Wallet) error {
 			 `
 	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, wallet.Balance, wallet.FrozenBalance, wallet.UserID).Scan(&wallet.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrWalletNotFound
+			return entity.ErrWalletNotFound
 		}
 		return fmt.Errorf("not update wallet: %w", err)
 	}

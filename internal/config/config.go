@@ -31,8 +31,8 @@ type PostgresConfig struct {
 
 type JWTConfig struct {
 	JWTKey 	  	string 			`env:"JWT_KEY" env-required:"true"`
-	AccessTTL 	time.Duration	`env:"ACCESS_TTL" env-default:"900s"`
-	RefreshTTL 	time.Duration 	`env:"REFRESH_TTL" env-default:"2160000s"`
+	AccessTTL 	time.Duration	`env:"ACCESS_TTL" env-default:"15m"`
+	RefreshTTL 	time.Duration 	`env:"REFRESH_TTL" env-default:"720h"`
 }
 
 
