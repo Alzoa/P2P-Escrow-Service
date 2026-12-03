@@ -23,4 +23,4 @@ migrate-down:
 	migrate -path $(MIGRATIONS_PATH) -database "$(DB_URL)" down 1
 
 in-database:
-	@docker exec -it $(CONTAINER_NAME) psql -U a1zoa -d escrow_db
+	@docker exec -it $(CONTAINER_NAME) psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
