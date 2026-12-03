@@ -2,8 +2,10 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"escrow-service/internal/entity"
 	"escrow-service/pkg/authenticator"
+	"escrow-service/pkg/hasher"
 	"fmt"
 	"net/mail"
 	"strings"
@@ -26,7 +28,7 @@ type TxManager interface {
 	WithinTransaction(ctx context.Context, fn func(ctx context.Context) error) error
 }
 
-type PasswordHash interface {
+type PasswordHasher interface {
 	GeneratePasswordHash(password string) (string, error)
 	PasswordCheck(hashPass string, pass string) error
 }
@@ -41,7 +43,7 @@ type AuthUsecase struct {
 	users   UserRepository
 	wallets WalletRepository
 	tx      TxManager
-	hasher  PasswordHash
+	hasher  PasswordHasher
 	tokens  TokenManager
 }
 
@@ -49,7 +51,7 @@ func NewAuthUsecase(
 	users UserRepository,
 	wallets WalletRepository,
 	tx TxManager,
-	hasher PasswordHash,
+	hasher PasswordHasher,
 	tokens TokenManager,
 ) *AuthUsecase {
 	return &AuthUsecase{
@@ -63,6 +65,11 @@ func NewAuthUsecase(
 
 type RegisterInput struct {
 	Username string
+	Email    string
+	Password string
+}
+
+type LoginInput struct {
 	Email    string
 	Password string
 }
@@ -144,5 +151,80 @@ func (u *AuthUsecase) Register(ctx context.Context, reg RegisterInput) (*AuthOut
 		User:         user,
 		AccessToken:  accessToken,
 		RefreshToken: refreshToken,
+	}, nil
+}
+
+func (u *AuthUsecase) Login(ctx context.Context, input LoginInput) (*AuthOutput, error) {
+	password := input.Password
+	email := input.Email
+	email = strings.TrimSpace(email)
+	email = strings.ToLower(email)
+
+	if email == "" || password == "" {
+		return nil, entity.ErrInvalidInput
+	}
+
+	user, err := u.users.GetByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, entity.ErrUserNotFound) {
+			return nil, entity.ErrInvalidLogin
+		}
+		return nil, fmt.Errorf("user get by email: %w", err)
+	}
+
+	if err := u.hasher.PasswordCheck(user.PasswordHash, password); errors.Is(err, hasher.ErrPassIncorrect) {
+		return nil, entity.ErrInvalidLogin
+	} else if err != nil {
+		return nil, fmt.Errorf("password check: %w", err)
+	}
+
+	accessToken, err := u.tokens.GenerateAccessToken(user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("generate access token failed: %w", err)
+	}
+	refreshToken, err := u.tokens.GenerateRefreshToken(user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("generate refresh token failed: %w", err)
+	}
+
+	return &AuthOutput{
+		User:         user,
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+	}, nil
+}
+
+func (u *AuthUsecase) Refresh(ctx context.Context, refreshToken string) (*AuthOutput, error) {
+	refreshToken = strings.TrimSpace(refreshToken)
+	if refreshToken == "" {
+		return nil, entity.ErrInvalidInput
+	}
+
+	claims, err := u.tokens.ParseToken(refreshToken)
+	if err != nil {
+		return nil, fmt.Errorf("err token: %w", err)
+	}
+	if claims.Type != authenticator.TokenTypeRefresh {
+		return nil, entity.ErrInvalidTokenType
+	}
+
+	user, err := u.users.GetByID(ctx, claims.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("err get by id: %w", err)
+	}
+
+	accessToken, err := u.tokens.GenerateAccessToken(user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("generate access token failed: %w", err)
+	}
+	refreshTokenNew, err := u.tokens.GenerateRefreshToken(user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("generate refresh token failed: %w", err)
+	}
+
+	return &AuthOutput{
+		User:         user,
+		AccessToken:  accessToken,
+		RefreshToken: refreshTokenNew,
 	}, nil
 }
