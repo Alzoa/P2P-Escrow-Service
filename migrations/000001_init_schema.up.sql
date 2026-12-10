@@ -8,7 +8,7 @@ CREATE TABLE escrow.users
     email         VARCHAR(150) NOT NULL UNIQUE CHECK(char_length(email)    BETWEEN 5 AND 150),
     password_hash VARCHAR(255) NOT NULL,
     created_at    TIMESTAMPTZ  NOT NULL        DEFAULT now(),
-    updated_at    TIMESTAMPTZ  NOT NULL         DEFAULT now()
+    updated_at    TIMESTAMPTZ  NOT NULL        DEFAULT now()
 );
 
 

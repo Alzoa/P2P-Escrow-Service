@@ -118,24 +118,25 @@ func (u *AuthUsecase) Register(ctx context.Context, reg RegisterInput) (*AuthOut
 		PasswordHash: passwordHash,
 	}
 
-	if err := u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
-		if err := u.users.Create(txCtx, user); err != nil {
-			return fmt.Errorf("user creation failed: %w", err)
-		}
+	if err := u.tx.WithinTransaction(ctx, 
+		func(txCtx context.Context) error {
+			if err := u.users.Create(txCtx, user); err != nil {
+				return fmt.Errorf("user creation failed: %w", err)
+			}
 
-		wallet := &entity.Wallet{
-			UserID:        user.ID,
-			Balance:       decimal.Zero,
-			FrozenBalance: decimal.Zero,
-		}
+			wallet := &entity.Wallet{
+				UserID:        user.ID,
+				Balance:       decimal.Zero,
+				FrozenBalance: decimal.Zero,
+			}
 
-		if err := u.wallets.Create(txCtx, wallet); err != nil {
-			return fmt.Errorf("wallet creation failed: %w", err)
-		}
+			if err := u.wallets.Create(txCtx, wallet); err != nil {
+				return fmt.Errorf("wallet creation failed: %w", err)
+			}
 
-		return nil
-	}); err != nil {
-		return nil, fmt.Errorf("transaction failed: %w", err)
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("transaction failed: %w", err)
 	}
 
 	accessToken, err := u.tokens.GenerateAccessToken(user.ID)

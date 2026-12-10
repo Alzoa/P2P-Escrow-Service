@@ -65,8 +65,8 @@ func (r *WalletRepo) Update(ctx context.Context, wallet *entity.Wallet) error {
 			  	frozen_balance = $2,		
 			  	updated_at = NOW()
 			  WHERE user_id = $3
-			  RETURNING updated_at
-			 `
+			  RETURNING updated_at`
+			  
 	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, wallet.Balance, wallet.FrozenBalance, wallet.UserID).Scan(&wallet.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return entity.ErrWalletNotFound

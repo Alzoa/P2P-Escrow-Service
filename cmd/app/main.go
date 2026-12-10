@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
 	"escrow-service/internal/config"
-	"escrow-service/internal/entity"
 	"escrow-service/internal/repository/pgrepo"
 	"escrow-service/internal/usecase"
 	"escrow-service/pkg/authenticator"
@@ -35,4 +33,10 @@ func main() {
 	
 	_ = usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager)
 
+	dealRepo := pgrepo.NewDealRepo(poolConn)
+	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager)
+	if err != nil {
+		log.Fatalf("not create dealUsecase: %v", err)
+	}
+	
 }
