@@ -5,6 +5,7 @@ import (
 	"errors"
 	"escrow-service/internal/entity"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -64,21 +65,21 @@ func (r *DealRepo) GetByIDForUpdate(ctx context.Context, id int64) (*entity.Deal
 	return d, nil
 }
 
-func (r *DealRepo) UpdateStatus(ctx context.Context, id int64, status entity.DealStatus) error {
+func (r *DealRepo) UpdateStatus(ctx context.Context, id int64, status entity.DealStatus) (time.Time, error) {
 	query := `UPDATE escrow.deals
 			  SET
 			  	status = $1, updated_at = NOW()
 				WHERE id = $2
-				RETURNING id, status, updated_at`
+				RETURNING updated_at`
 
-	d := &entity.Deal{}
-	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, status, id).Scan(&d.ID, &d.Status, &d.UpdatedAt); err != nil {
+	var updatedAt time.Time
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, status, id).Scan(&updatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return entity.ErrDealNotFound
+			return time.Time{}, entity.ErrDealNotFound
 		}
-		return fmt.Errorf("failed updated status: %w", err)
+		return time.Time{}, fmt.Errorf("failed updated status: %w", err)
 	}
-	return nil
+	return updatedAt, nil
 }
 
 func (r *DealRepo) ListByUserID(ctx context.Context, userID int64) ([]*entity.Deal, error) {
