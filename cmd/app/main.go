@@ -35,8 +35,5 @@ func main() {
 
 	dealRepo := pgrepo.NewDealRepo(poolConn)
 	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager)
-	if err != nil {
-		log.Fatalf("not create dealUsecase: %v", err)
-	}
 	
 }

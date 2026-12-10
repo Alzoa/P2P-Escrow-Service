@@ -250,7 +250,9 @@ func (u *DealUsecase) Cancel(ctx context.Context, dealID, userID int64) (*entity
 		switch deal.Status {
 
 		case entity.DealStatusCreated:
+			if userID != deal.BuyerID {
 				return entity.ErrAccessDenied
+			}
 			
 
 		case entity.DealStatusFunded:
