@@ -8,6 +8,7 @@ import (
 	"escrow-service/pkg/authenticator"
 	"escrow-service/pkg/hasher"
 	"escrow-service/pkg/postgres"
+	"escrow-service/pkg/redis"
 	"fmt"
 	"log"
 )
@@ -20,7 +21,18 @@ func main() {
 		log.Fatalf("failed to init postgres: %v", err)
 	}
 	defer poolConn.Close()
-	fmt.Println("Successful create pool")
+	fmt.Println("Successful create poolPostgres")
+
+	redisClient, err := redis.NewRedis(ctx, cfg.Redis.Host, cfg.Redis.Port, cfg.Redis.Password, cfg.Redis.DB, cfg.Redis.MaxPoolSize, cfg.Redis.DialTimeout, cfg.Redis.ReadTimeout, cfg.Redis.WriteTimeout)
+	if err != nil {
+		log.Fatalf("failed to init redis: %v", err)
+	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			log.Printf("failed to close redis client: %v", err)
+		}
+	}()
+	fmt.Println("Successful create redis client")
 
 	userRepo := pgrepo.NewUserRepo(poolConn)
 	walletRepo := pgrepo.NewWalletRepo(poolConn)
@@ -35,5 +47,7 @@ func main() {
 
 	dealRepo := pgrepo.NewDealRepo(poolConn)
 	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager)
-	
+
+
+
 }

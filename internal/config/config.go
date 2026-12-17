@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"time"
+
 	"github.com/ilyakaznacheev/cleanenv"
 )
 
@@ -11,7 +12,8 @@ type Config struct {
 	App      AppConfig
 	HTTP     HTTPConfig
 	Postgres PostgresConfig
-	JWT		 JWTConfig
+	JWT      JWTConfig
+	Redis    RedisConfig
 }
 
 type AppConfig struct {
@@ -30,11 +32,21 @@ type PostgresConfig struct {
 }
 
 type JWTConfig struct {
-	JWTKey 	  	string 			`env:"JWT_KEY" env-required:"true"`
-	AccessTTL 	time.Duration	`env:"ACCESS_TTL" env-default:"15m"`
-	RefreshTTL 	time.Duration 	`env:"REFRESH_TTL" env-default:"720h"`
+	JWTKey     string        `env:"JWT_KEY" env-required:"true"`
+	AccessTTL  time.Duration `env:"ACCESS_TTL" env-default:"15m"`
+	RefreshTTL time.Duration `env:"REFRESH_TTL" env-default:"720h"`
 }
 
+type RedisConfig struct {
+	Host         string        `env:"REDIS_HOST" env-required:"true"`
+	Port         string        `env:"REDIS_PORT" env-default:"6379"`
+	Password     string        `env:"REDIS_PASSWORD" env-required:"true"`
+	DB           int           `env:"REDIS_DB" env-default:"0"`
+	MaxPoolSize  int           `env:"REDIS_POOL_SIZE" env-default:"10"`
+	DialTimeout  time.Duration `env:"REDIS_DIAL_TIMEOUT" env-default:"5s"`
+	ReadTimeout  time.Duration `env:"REDIS_READ_TIMEOUT" env-default:"3s"`
+	WriteTimeout time.Duration `env:"REDIS_WRITE_TIMEOUT" env-default:"3s"`
+}
 
 func MustLoad() *Config {
 	var cfg Config
