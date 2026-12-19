@@ -23,7 +23,7 @@ migrate-down:
 
 
 in-database:
-	docker compose exec postgres_db ... psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
+	docker compose exec postgres_db psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
 
 
 redis-cli:

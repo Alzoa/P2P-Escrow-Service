@@ -4,6 +4,7 @@ import (
 	"context"
 	"escrow-service/internal/config"
 	"escrow-service/internal/repository/pgrepo"
+	"escrow-service/internal/repository/redisrepo"
 	"escrow-service/internal/usecase"
 	"escrow-service/pkg/authenticator"
 	"escrow-service/pkg/hasher"
@@ -11,11 +12,13 @@ import (
 	"escrow-service/pkg/redis"
 	"fmt"
 	"log"
+	"time"
 )
 
 func main() {
 	ctx := context.Background()
 	cfg := config.MustLoad()
+
 	poolConn, err := postgres.NewPostgres(ctx, cfg.Postgres.URL, cfg.Postgres.MaxPoolSize)
 	if err != nil {
 		log.Fatalf("failed to init postgres: %v", err)
@@ -38,16 +41,15 @@ func main() {
 	walletRepo := pgrepo.NewWalletRepo(poolConn)
 	txManager := pgrepo.NewTxManager(poolConn)
 	costHash := hasher.NewHasher(0)
+	redisLocker := redisrepo.NewLocker(redisClient)
 	tokenManager, err := authenticator.NewTokenManager(cfg.JWT.JWTKey, cfg.JWT.AccessTTL, cfg.JWT.RefreshTTL)
 	if err != nil {
 		log.Fatalf("not create tokenManager: %v", err)
 	}
-	
+
 	_ = usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager)
-
+	
 	dealRepo := pgrepo.NewDealRepo(poolConn)
-	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager)
-
-
+	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager, redisLocker, 5*time.Second)
 
 }
