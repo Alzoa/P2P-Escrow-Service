@@ -39,17 +39,19 @@ func main() {
 
 	userRepo := pgrepo.NewUserRepo(poolConn)
 	walletRepo := pgrepo.NewWalletRepo(poolConn)
+	dealRepo := pgrepo.NewDealRepo(poolConn)
 	txManager := pgrepo.NewTxManager(poolConn)
 	costHash := hasher.NewHasher(0)
 	redisLocker := redisrepo.NewLocker(redisClient)
+	idempotencyStore := redisrepo.NewIdempotencyStore(redisClient)
 	tokenManager, err := authenticator.NewTokenManager(cfg.JWT.JWTKey, cfg.JWT.AccessTTL, cfg.JWT.RefreshTTL)
 	if err != nil {
 		log.Fatalf("not create tokenManager: %v", err)
 	}
 
 	_ = usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager)
-	
-	dealRepo := pgrepo.NewDealRepo(poolConn)
+
 	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager, redisLocker, 5*time.Second)
 
+	_ = idempotencyStore
 }
