@@ -55,8 +55,6 @@ func main() {
 
 	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager, redisLocker, 5*time.Second)
 
-	_ = idempotencyStore
-
 	healthHandler := httpdelivery.NewHealthHandler(
 		poolConn,
 		httpdelivery.HealthCheckerFunc(func(ctx context.Context) error {
@@ -65,7 +63,13 @@ func main() {
 	)
 
 	router := httpdelivery.NewRouter(httpdelivery.RouterDeps{
-		Health: healthHandler,
+		Health:           healthHandler,
+		TokenParser:      tokenManager,
+		IdempotencyStore: idempotencyStore,
+		IdempotencyCfg: httpdelivery.IdempotencyConfig{
+			ProcessingTTL: 30 * time.Second,
+			CompletedTTL:  24 * time.Hour,
+		},
 	})
 
 	server := httpdelivery.NewServer(httpdelivery.ServerConfig{

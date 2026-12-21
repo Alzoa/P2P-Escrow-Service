@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log"
 	"net/http"
-	"reflect"
 	"sync"
 	"time"
 )
@@ -31,30 +30,16 @@ type HealthHandler struct {
 }
 
 func NewHealthHandler(postgres, redis HealthChecker) *HealthHandler {
-	if isNilChecker(postgres) {
+	if isNilInterface(postgres) {
 		postgres = nil
 	}
-	if isNilChecker(redis) {
+	if isNilInterface(redis) {
 		redis = nil
 	}
 
 	return &HealthHandler{
 		postgres: postgres,
 		redis:    redis,
-	}
-}
-
-func isNilChecker(c HealthChecker) bool {
-	if c == nil {
-		return true
-	}
-
-	v := reflect.ValueOf(c)
-	switch v.Kind() {
-	case reflect.Ptr, reflect.Func, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan:
-		return v.IsNil()
-	default:
-		return false
 	}
 }
 

@@ -230,6 +230,7 @@ func handleError(w http.ResponseWriter, err error) {
 		return
 	case errors.Is(err, errRequestTimeout):
 		log.Printf("request read timeout: %v", err)
+		markTransientError(w)
 		writeError(w, http.StatusRequestTimeout, "REQUEST_TIMEOUT", "request read timeout")
 	case errors.Is(err, errBodyTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body too large")
@@ -266,8 +267,10 @@ func handleError(w http.ResponseWriter, err error) {
 	case errors.Is(err, entity.ErrInvalidDealStatus):
 		writeError(w, http.StatusConflict, "INVALID_DEAL_STATUS", "invalid deal status for this operation")
 	case errors.Is(err, entity.ErrResourceLocked):
+		markTransientError(w)
 		writeError(w, http.StatusConflict, "RESOURCE_LOCKED", "resource is currently locked")
 	case errors.Is(err, entity.ErrIdempotencyInProgress):
+		markTransientError(w)
 		writeError(w, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "request is already in progress")
 	case errors.Is(err, entity.ErrInsufficientFunds):
 		writeError(w, http.StatusUnprocessableEntity, "INSUFFICIENT_FUNDS", "insufficient funds")
