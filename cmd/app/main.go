@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"escrow-service/internal/config"
-	"escrow-service/internal/delivery/http"
+	httpdelivery "escrow-service/internal/delivery/http"
 	"escrow-service/internal/repository/pgrepo"
 	"escrow-service/internal/repository/redisrepo"
 	"escrow-service/internal/usecase"
@@ -51,7 +51,8 @@ func main() {
 		log.Fatalf("not create tokenManager: %v", err)
 	}
 
-	_ = usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager, refreshTokenStore)
+	authUsecase := usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager, refreshTokenStore)
+	walletUsecase := usecase.NewWalletUsecase(walletRepo, txManager)
 
 	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager, redisLocker, 5*time.Second)
 
@@ -61,9 +62,13 @@ func main() {
 			return redisClient.Ping(ctx).Err()
 		}),
 	)
+	authHandler := httpdelivery.NewAuthHandler(authUsecase)
+	walletHandler := httpdelivery.NewWalletHandler(walletUsecase)
 
 	router := httpdelivery.NewRouter(httpdelivery.RouterDeps{
 		Health:           healthHandler,
+		Auth:             authHandler,
+		Wallet:           walletHandler,
 		TokenParser:      tokenManager,
 		IdempotencyStore: idempotencyStore,
 		IdempotencyCfg: httpdelivery.IdempotencyConfig{

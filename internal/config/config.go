@@ -22,7 +22,7 @@ type AppConfig struct {
 
 type HTTPConfig struct {
 	Port        string        `env:"HTTP_PORT" env-default:":8080"`
-	Timeout     time.Duration `env:"HTTP_TIMEOUT" env-default:"4s"`
+	Timeout     time.Duration `env:"HTTP_TIMEOUT" env-default:"10s"`
 	IdleTimeout time.Duration `env:"HTTP_IDLE_TIMEOUT" env-default:"60s"`
 }
 

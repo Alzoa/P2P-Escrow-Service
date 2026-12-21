@@ -4,7 +4,7 @@ package main
 import (
 	"context"
 	"escrow-service/internal/config"
-	"escrow-service/internal/delivery/http"
+	httpdelivery "escrow-service/internal/delivery/http"
 	"escrow-service/internal/repository/pgrepo"
 	"escrow-service/internal/repository/redisrepo"
 	"escrow-service/internal/usecase"
@@ -52,7 +52,8 @@ func main() {
 		log.Fatalf("not create tokenManager: %v", err)
 	}
 
-	_ = usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager, refreshTokenStore)
+	authUsecase := usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager, refreshTokenStore)
+	walletUsecase := usecase.NewWalletUsecase(walletRepo, txManager)
 
 	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager, redisLocker, 5*time.Second)
 
@@ -62,9 +63,13 @@ func main() {
 			return redisClient.Ping(ctx).Err()
 		}),
 	)
+	authHandler := httpdelivery.NewAuthHandler(authUsecase)
+	walletHandler := httpdelivery.NewWalletHandler(walletUsecase)
 
 	router := httpdelivery.NewRouter(httpdelivery.RouterDeps{
 		Health:           healthHandler,
+		Auth:             authHandler,
+		Wallet:           walletHandler,
 		TokenParser:      tokenManager,
 		IdempotencyStore: idempotencyStore,
 		IdempotencyCfg: httpdelivery.IdempotencyConfig{
@@ -212,7 +217,7 @@ type AppConfig struct {
 
 type HTTPConfig struct {
 	Port        string        `env:"HTTP_PORT" env-default:":8080"`
-	Timeout     time.Duration `env:"HTTP_TIMEOUT" env-default:"4s"`
+	Timeout     time.Duration `env:"HTTP_TIMEOUT" env-default:"10s"`
 	IdleTimeout time.Duration `env:"HTTP_IDLE_TIMEOUT" env-default:"60s"`
 }
 
@@ -250,6 +255,167 @@ func MustLoad() *Config {
 		}
 	}
 	return &cfg
+}
+
+==> ./internal/delivery/http/auth.go <==
+package httpdelivery
+
+import (
+	"context"
+	"errors"
+	"escrow-service/internal/usecase"
+	"net/http"
+	"time"
+)
+
+type AuthUsecase interface {
+	Register(ctx context.Context, reg usecase.RegisterInput) (*usecase.AuthOutput, error)
+	Login(ctx context.Context, input usecase.LoginInput) (*usecase.AuthOutput, error)
+	Refresh(ctx context.Context, refreshToken string) (*usecase.AuthOutput, error)
+	Logout(ctx context.Context, refreshToken string) error
+}
+
+type AuthHandler struct {
+	auth AuthUsecase
+}
+
+func NewAuthHandler(auth AuthUsecase) *AuthHandler {
+	if isNilInterface(auth) {
+		panic("httpdelivery: NewAuthHandler requires non-nil AuthUsecase")
+	}
+
+	return &AuthHandler{
+		auth: auth,
+	}
+}
+
+type registerRequest struct {
+	Username string `json:"username"`
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type loginRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type refreshTokenRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+
+type userResponse struct {
+	ID        int64     `json:"id"`
+	Username  string    `json:"username"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type authResponse struct {
+	User         userResponse `json:"user"`
+	AccessToken  string       `json:"access_token"`
+	RefreshToken string       `json:"refresh_token"`
+}
+
+func toAuthResponse(out *usecase.AuthOutput) (authResponse, error) {
+	if out == nil || out.User == nil {
+		return authResponse{}, errors.New("auth usecase returned empty output")
+	}
+
+	return authResponse{
+		User: userResponse{
+			ID:        out.User.ID,
+			Username:  out.User.UserName,
+			Email:     out.User.Email,
+			CreatedAt: out.User.CreatedAt,
+			UpdatedAt: out.User.UpdatedAt,
+		},
+		AccessToken:  out.AccessToken,
+		RefreshToken: out.RefreshToken,
+	}, nil
+}
+
+func writeAuthResponse(w http.ResponseWriter, status int, out *usecase.AuthOutput) {
+	resp, err := toAuthResponse(out)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	writeJSON(w, status, resp)
+}
+
+func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
+	var req registerRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		handleError(w, err)
+		return
+	}
+
+	out, err := h.auth.Register(r.Context(), usecase.RegisterInput{
+		Username: req.Username,
+		Email:    req.Email,
+		Password: req.Password,
+	})
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	writeAuthResponse(w, http.StatusCreated, out)
+}
+
+func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
+	var req loginRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		handleError(w, err)
+		return
+	}
+
+	out, err := h.auth.Login(r.Context(), usecase.LoginInput{
+		Email:    req.Email,
+		Password: req.Password,
+	})
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	writeAuthResponse(w, http.StatusOK, out)
+}
+
+func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
+	var req refreshTokenRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		handleError(w, err)
+		return
+	}
+
+	out, err := h.auth.Refresh(r.Context(), req.RefreshToken)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	writeAuthResponse(w, http.StatusOK, out)
+}
+
+func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	var req refreshTokenRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		handleError(w, err)
+		return
+	}
+
+	if err := h.auth.Logout(r.Context(), req.RefreshToken); err != nil {
+		handleError(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusNoContent, nil)
 }
 
 ==> ./internal/delivery/http/health.go <==
@@ -1021,6 +1187,8 @@ import (
 
 type RouterDeps struct {
 	Health           *HealthHandler
+	Auth             *AuthHandler
+	Wallet           *WalletHandler
 	TokenParser      TokenParser
 	IdempotencyStore IdempotencyStore
 	IdempotencyCfg   IdempotencyConfig
@@ -1030,12 +1198,21 @@ func NewRouter(deps RouterDeps) http.Handler {
 	if deps.Health == nil {
 		panic("httpdelivery: NewRouter requires non-nil Health handler")
 	}
+	if deps.Auth == nil {
+		panic("httpdelivery: NewRouter requires non-nil Auth handler")
+	}
+	if deps.Wallet == nil {
+		panic("httpdelivery: NewRouter requires non-nil Wallet handler")
+	}
 	if isNilInterface(deps.TokenParser) {
 		panic("httpdelivery: NewRouter requires non-nil TokenParser")
 	}
 	if isNilInterface(deps.IdempotencyStore) {
 		panic("httpdelivery: NewRouter requires non-nil IdempotencyStore")
 	}
+
+	authMW := AuthMiddleware(deps.TokenParser)
+	idempotencyMW := IdempotencyMiddleware(deps.IdempotencyStore, deps.IdempotencyCfg)
 
 	r := chi.NewRouter()
 
@@ -1050,6 +1227,25 @@ func NewRouter(deps RouterDeps) http.Handler {
 	})
 
 	r.Get("/health", deps.Health.Check)
+
+	r.Route("/api/v1", func(r chi.Router) {
+		r.Route("/auth", func(r chi.Router) {
+			r.Post("/register", deps.Auth.Register)
+			r.Post("/login", deps.Auth.Login)
+			r.Post("/refresh", deps.Auth.Refresh)
+			r.Post("/logout", deps.Auth.Logout)
+		})
+
+		r.Group(func(r chi.Router) {
+			r.Use(authMW)
+
+			r.Route("/wallets", func(r chi.Router) {
+				r.Get("/me", deps.Wallet.GetMyWallet)
+				r.With(idempotencyMW).Post("/deposit", deps.Wallet.Deposit)
+				r.With(idempotencyMW).Post("/withdraw", deps.Wallet.Withdraw)
+			})
+		})
+	})
 
 	return r
 }
@@ -1068,6 +1264,9 @@ import (
 
 const (
 	defaultReadHeaderTimeout = 5 * time.Second
+	defaultReadTimeout       = 10 * time.Second
+	defaultWriteTimeout      = 10 * time.Second
+	defaultIdleTimeout       = 60 * time.Second
 	defaultMaxHeaderBytes    = 1 << 20 // 1 MB
 )
 
@@ -1085,11 +1284,30 @@ type Server struct {
 }
 
 func NewServer(cfg ServerConfig, handler http.Handler) *Server {
+	if isNilInterface(handler) {
+		panic("httpdelivery: NewServer requires non-nil handler")
+	}
+
+	readTimeout := cfg.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultReadTimeout
+	}
+
+	writeTimeout := cfg.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultWriteTimeout
+	}
+
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
+
 	readHeaderTimeout := cfg.ReadHeaderTimeout
 	if readHeaderTimeout <= 0 {
 		readHeaderTimeout = defaultReadHeaderTimeout
-		if cfg.ReadTimeout > 0 && cfg.ReadTimeout < readHeaderTimeout {
-			readHeaderTimeout = cfg.ReadTimeout
+		if readTimeout < readHeaderTimeout {
+			readHeaderTimeout = readTimeout
 		}
 	}
 
@@ -1103,9 +1321,9 @@ func NewServer(cfg ServerConfig, handler http.Handler) *Server {
 			Addr:              normalizeAddr(cfg.Addr),
 			Handler:           handler,
 			ReadHeaderTimeout: readHeaderTimeout,
-			ReadTimeout:       cfg.ReadTimeout,
-			WriteTimeout:      cfg.WriteTimeout,
-			IdleTimeout:       cfg.IdleTimeout,
+			ReadTimeout:       readTimeout,
+			WriteTimeout:      writeTimeout,
+			IdleTimeout:       idleTimeout,
 			MaxHeaderBytes:    maxHeaderBytes,
 		},
 	}
@@ -1138,6 +1356,139 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return fmt.Errorf("http server shutdown: %w", err)
 	}
 	return nil
+}
+
+==> ./internal/delivery/http/wallet.go <==
+package httpdelivery
+
+import (
+	"context"
+	"errors"
+	"escrow-service/internal/entity"
+	"net/http"
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+type WalletUsecase interface {
+	GetByUserID(ctx context.Context, userID int64) (*entity.Wallet, error)
+	Deposit(ctx context.Context, userID int64, amount decimal.Decimal) (*entity.Wallet, error)
+	Withdraw(ctx context.Context, userID int64, amount decimal.Decimal) (*entity.Wallet, error)
+}
+
+type WalletHandler struct {
+	wallets WalletUsecase
+}
+
+func NewWalletHandler(wallets WalletUsecase) *WalletHandler {
+	if isNilInterface(wallets) {
+		panic("httpdelivery: NewWalletHandler requires non-nil WalletUsecase")
+	}
+
+	return &WalletHandler{
+		wallets: wallets,
+	}
+}
+
+type walletAmountRequest struct {
+	Amount decimal.Decimal `json:"amount"`
+}
+
+type walletResponse struct {
+	ID            int64     `json:"id"`
+	UserID        int64     `json:"user_id"`
+	Balance       string    `json:"balance"`
+	FrozenBalance string    `json:"frozen_balance"`
+	Currency      string    `json:"currency"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+func toWalletResponse(wallet *entity.Wallet) (walletResponse, error) {
+	if wallet == nil {
+		return walletResponse{}, errors.New("wallet usecase returned nil wallet")
+	}
+
+	return walletResponse{
+		ID:            wallet.ID,
+		UserID:        wallet.UserID,
+		Balance:       wallet.Balance.StringFixed(2),
+		FrozenBalance: wallet.FrozenBalance.StringFixed(2),
+		Currency:      wallet.Currency,
+		CreatedAt:     wallet.CreatedAt,
+		UpdatedAt:     wallet.UpdatedAt,
+	}, nil
+}
+
+func writeWalletResponse(w http.ResponseWriter, status int, wallet *entity.Wallet) {
+	resp, err := toWalletResponse(wallet)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	writeJSON(w, status, resp)
+}
+
+func (h *WalletHandler) GetMyWallet(w http.ResponseWriter, r *http.Request) {
+	userID, ok := userIDFromContext(r.Context())
+	if !ok {
+		handleError(w, errors.New("authenticated user not found in context"))
+		return
+	}
+
+	wallet, err := h.wallets.GetByUserID(r.Context(), userID)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	writeWalletResponse(w, http.StatusOK, wallet)
+}
+
+func (h *WalletHandler) Deposit(w http.ResponseWriter, r *http.Request) {
+	userID, ok := userIDFromContext(r.Context())
+	if !ok {
+		handleError(w, errors.New("authenticated user not found in context"))
+		return
+	}
+
+	var req walletAmountRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		handleError(w, err)
+		return
+	}
+
+	wallet, err := h.wallets.Deposit(r.Context(), userID, req.Amount)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	writeWalletResponse(w, http.StatusOK, wallet)
+}
+
+func (h *WalletHandler) Withdraw(w http.ResponseWriter, r *http.Request) {
+	userID, ok := userIDFromContext(r.Context())
+	if !ok {
+		handleError(w, errors.New("authenticated user not found in context"))
+		return
+	}
+
+	var req walletAmountRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		handleError(w, err)
+		return
+	}
+
+	wallet, err := h.wallets.Withdraw(r.Context(), userID, req.Amount)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	writeWalletResponse(w, http.StatusOK, wallet)
 }
 
 ==> ./internal/entity/deal.go <==
@@ -2219,19 +2570,14 @@ func (u *DealUsecase) withDealLock(ctx context.Context, dealID int64, fn func() 
 }
 
 func (u *DealUsecase) Create(ctx context.Context, input CreateDealInput) (*entity.Deal, error) {
-	var maxDealAmount = decimal.RequireFromString("9999999999999999.99")
-
 	if input.BuyerID <= 0 || input.SellerID <= 0 {
 		return nil, entity.ErrInvalidInput
 	}
 	if input.BuyerID == input.SellerID {
 		return nil, entity.ErrSelfDeal
 	}
-	if input.Amount.GreaterThan(maxDealAmount) {
-		return nil, fmt.Errorf("amount is too large: %w", entity.ErrInvalidInput)
-	}
-	if input.Amount.LessThanOrEqual(decimal.Zero) || !input.Amount.Equal(input.Amount.Round(2)) {
-		return nil, fmt.Errorf("amount is less than zero or contains decimal numbers: %w", entity.ErrInvalidInput)
+	if err := validateAmount(input.Amount); err != nil {
+		return nil, err
 	}
 
 	description := strings.TrimSpace(input.Description)
@@ -2497,6 +2843,130 @@ func (u *DealUsecase) ListByUserID(ctx context.Context, userID int64) ([]*entity
 	}
 
 	return deals, nil
+}
+
+==> ./internal/usecase/wallet.go <==
+package usecase
+
+import (
+	"context"
+	"escrow-service/internal/entity"
+	"fmt"
+
+	"github.com/shopspring/decimal"
+)
+
+var maxAmount = decimal.RequireFromString("9999999999999999.99")
+
+func validateAmount(amount decimal.Decimal) error {
+	if amount.LessThanOrEqual(decimal.Zero) {
+		return fmt.Errorf("amount must be greater than zero: %w", entity.ErrInvalidInput)
+	}
+	if !amount.Equal(amount.Round(2)) {
+		return fmt.Errorf("amount must have at most 2 decimal places: %w", entity.ErrInvalidInput)
+	}
+	if amount.GreaterThan(maxAmount) {
+		return fmt.Errorf("amount exceeds maximum allowed value: %w", entity.ErrInvalidInput)
+	}
+	return nil
+}
+
+type WalletStore interface {
+	GetByUserID(ctx context.Context, userID int64) (*entity.Wallet, error)
+	GetByUserIDForUpdate(ctx context.Context, userID int64) (*entity.Wallet, error)
+	Update(ctx context.Context, wallet *entity.Wallet) error
+}
+
+type WalletUsecase struct {
+	wallets WalletStore
+	tx      TxManager
+}
+
+func NewWalletUsecase(wallets WalletStore, tx TxManager) *WalletUsecase {
+	return &WalletUsecase{
+		wallets: wallets,
+		tx:      tx,
+	}
+}
+
+func (u *WalletUsecase) GetByUserID(ctx context.Context, userID int64) (*entity.Wallet, error) {
+	if userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+
+	wallet, err := u.wallets.GetByUserID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("get wallet by user id: %w", err)
+	}
+
+	return wallet, nil
+}
+
+func (u *WalletUsecase) Deposit(ctx context.Context, userID int64, amount decimal.Decimal) (*entity.Wallet, error) {
+	if userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+	if err := validateAmount(amount); err != nil {
+		return nil, err
+	}
+
+	var updated *entity.Wallet
+	if err := u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+		wallet, err := u.wallets.GetByUserIDForUpdate(txCtx, userID)
+		if err != nil {
+			return err
+		}
+
+		newBalance := wallet.Balance.Add(amount)
+		if newBalance.GreaterThan(maxAmount) {
+			return fmt.Errorf("wallet balance overflow: %w", entity.ErrInvalidInput)
+		}
+
+		wallet.Balance = newBalance
+		if err := u.wallets.Update(txCtx, wallet); err != nil {
+			return err
+		}
+
+		updated = wallet
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("deposit failed: %w", err)
+	}
+
+	return updated, nil
+}
+
+func (u *WalletUsecase) Withdraw(ctx context.Context, userID int64, amount decimal.Decimal) (*entity.Wallet, error) {
+	if userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+	if err := validateAmount(amount); err != nil {
+		return nil, err
+	}
+
+	var updated *entity.Wallet
+	if err := u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+		wallet, err := u.wallets.GetByUserIDForUpdate(txCtx, userID)
+		if err != nil {
+			return err
+		}
+
+		if wallet.Balance.LessThan(amount) {
+			return entity.ErrInsufficientFunds
+		}
+
+		wallet.Balance = wallet.Balance.Sub(amount)
+		if err := u.wallets.Update(txCtx, wallet); err != nil {
+			return err
+		}
+
+		updated = wallet
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("withdraw failed: %w", err)
+	}
+
+	return updated, nil
 }
 
 ==> ./Makefile <==

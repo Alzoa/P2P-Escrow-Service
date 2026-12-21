@@ -11,6 +11,9 @@ import (
 
 const (
 	defaultReadHeaderTimeout = 5 * time.Second
+	defaultReadTimeout       = 10 * time.Second
+	defaultWriteTimeout      = 10 * time.Second
+	defaultIdleTimeout       = 60 * time.Second
 	defaultMaxHeaderBytes    = 1 << 20 // 1 MB
 )
 
@@ -28,11 +31,30 @@ type Server struct {
 }
 
 func NewServer(cfg ServerConfig, handler http.Handler) *Server {
+	if isNilInterface(handler) {
+		panic("httpdelivery: NewServer requires non-nil handler")
+	}
+
+	readTimeout := cfg.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultReadTimeout
+	}
+
+	writeTimeout := cfg.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultWriteTimeout
+	}
+
+	idleTimeout := cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultIdleTimeout
+	}
+
 	readHeaderTimeout := cfg.ReadHeaderTimeout
 	if readHeaderTimeout <= 0 {
 		readHeaderTimeout = defaultReadHeaderTimeout
-		if cfg.ReadTimeout > 0 && cfg.ReadTimeout < readHeaderTimeout {
-			readHeaderTimeout = cfg.ReadTimeout
+		if readTimeout < readHeaderTimeout {
+			readHeaderTimeout = readTimeout
 		}
 	}
 
@@ -46,9 +68,9 @@ func NewServer(cfg ServerConfig, handler http.Handler) *Server {
 			Addr:              normalizeAddr(cfg.Addr),
 			Handler:           handler,
 			ReadHeaderTimeout: readHeaderTimeout,
-			ReadTimeout:       cfg.ReadTimeout,
-			WriteTimeout:      cfg.WriteTimeout,
-			IdleTimeout:       cfg.IdleTimeout,
+			ReadTimeout:       readTimeout,
+			WriteTimeout:      writeTimeout,
+			IdleTimeout:       idleTimeout,
 			MaxHeaderBytes:    maxHeaderBytes,
 		},
 	}
