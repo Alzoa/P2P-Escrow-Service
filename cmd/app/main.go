@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"escrow-service/internal/config"
+	"escrow-service/internal/delivery/http"
 	"escrow-service/internal/repository/pgrepo"
 	"escrow-service/internal/repository/redisrepo"
 	"escrow-service/internal/usecase"
@@ -55,4 +56,27 @@ func main() {
 	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager, redisLocker, 5*time.Second)
 
 	_ = idempotencyStore
+
+	healthHandler := httpdelivery.NewHealthHandler(
+		poolConn,
+		httpdelivery.HealthCheckerFunc(func(ctx context.Context) error {
+			return redisClient.Ping(ctx).Err()
+		}),
+	)
+
+	router := httpdelivery.NewRouter(httpdelivery.RouterDeps{
+		Health: healthHandler,
+	})
+
+	server := httpdelivery.NewServer(httpdelivery.ServerConfig{
+		Addr:         cfg.HTTP.Port,
+		ReadTimeout:  cfg.HTTP.Timeout,
+		WriteTimeout: cfg.HTTP.Timeout,
+		IdleTimeout:  cfg.HTTP.IdleTimeout,
+	}, router)
+
+	log.Printf("starting HTTP server on %s", server.Addr())
+	if err := server.Run(); err != nil {
+		log.Fatalf("http server stopped with error: %v", err)
+	}
 }

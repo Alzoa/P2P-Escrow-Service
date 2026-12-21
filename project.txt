@@ -1,0 +1,2341 @@
+==> ./cmd/app/main.go <==
+package main
+
+import (
+	"context"
+	"escrow-service/internal/config"
+	"escrow-service/internal/delivery/http"
+	"escrow-service/internal/repository/pgrepo"
+	"escrow-service/internal/repository/redisrepo"
+	"escrow-service/internal/usecase"
+	"escrow-service/pkg/authenticator"
+	"escrow-service/pkg/hasher"
+	"escrow-service/pkg/postgres"
+	"escrow-service/pkg/redis"
+	"fmt"
+	"log"
+	"time"
+)
+
+func main() {
+	ctx := context.Background()
+	cfg := config.MustLoad()
+
+	poolConn, err := postgres.NewPostgres(ctx, cfg.Postgres.URL, cfg.Postgres.MaxPoolSize)
+	if err != nil {
+		log.Fatalf("failed to init postgres: %v", err)
+	}
+	defer poolConn.Close()
+	fmt.Println("Successful create poolPostgres")
+
+	redisClient, err := redis.NewRedis(ctx, cfg.Redis.Host, cfg.Redis.Port, cfg.Redis.Password, cfg.Redis.DB, cfg.Redis.MaxPoolSize, cfg.Redis.DialTimeout, cfg.Redis.ReadTimeout, cfg.Redis.WriteTimeout)
+	if err != nil {
+		log.Fatalf("failed to init redis: %v", err)
+	}
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			log.Printf("failed to close redis client: %v", err)
+		}
+	}()
+	fmt.Println("Successful create redis client")
+
+	userRepo := pgrepo.NewUserRepo(poolConn)
+	walletRepo := pgrepo.NewWalletRepo(poolConn)
+	dealRepo := pgrepo.NewDealRepo(poolConn)
+	txManager := pgrepo.NewTxManager(poolConn)
+	costHash := hasher.NewHasher(0)
+	redisLocker := redisrepo.NewLocker(redisClient)
+	idempotencyStore := redisrepo.NewIdempotencyStore(redisClient)
+	refreshTokenStore := redisrepo.NewRefreshTokenStore(redisClient)
+	tokenManager, err := authenticator.NewTokenManager(cfg.JWT.JWTKey, cfg.JWT.AccessTTL, cfg.JWT.RefreshTTL)
+	if err != nil {
+		log.Fatalf("not create tokenManager: %v", err)
+	}
+
+	_ = usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager, refreshTokenStore)
+
+	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager, redisLocker, 5*time.Second)
+
+	_ = idempotencyStore
+
+	healthHandler := httpdelivery.NewHealthHandler(
+		poolConn,
+		httpdelivery.HealthCheckerFunc(func(ctx context.Context) error {
+			return redisClient.Ping(ctx).Err()
+		}),
+	)
+
+	router := httpdelivery.NewRouter(httpdelivery.RouterDeps{
+		Health: healthHandler,
+	})
+
+	server := httpdelivery.NewServer(httpdelivery.ServerConfig{
+		Addr:         cfg.HTTP.Port,
+		ReadTimeout:  cfg.HTTP.Timeout,
+		WriteTimeout: cfg.HTTP.Timeout,
+		IdleTimeout:  cfg.HTTP.IdleTimeout,
+	}, router)
+
+	log.Printf("starting HTTP server on %s", server.Addr())
+	if err := server.Run(); err != nil {
+		log.Fatalf("http server stopped with error: %v", err)
+	}
+}
+
+==> ./docker-compose.yml <==
+services:
+    postgres_db:
+        image: postgres:17-bookworm
+        restart: always
+        ports: 
+            - "${POSTGRES_PORT:-5432}:5432"
+        environment:
+            POSTGRES_USER:     ${POSTGRES_USER}
+            POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+            POSTGRES_DB:       ${POSTGRES_DB}
+        volumes:
+            - pgdata:/var/lib/postgresql/data
+    redis:
+        image: redis:7-alpine
+        restart: always
+        ports:
+            - "${REDIS_PORT:-6379}:6379"
+        command: redis-server --requirepass ${REDIS_PASSWORD} --maxmemory 512mb --maxmemory-policy noeviction
+
+
+volumes:
+    pgdata:
+==> ./.env.example <==
+# App
+APP_ENV=local
+
+# HTTP
+HTTP_PORT=:8080
+HTTP_TIMEOUT=10s
+HTTP_IDLE_TIMEOUT=60s
+
+# JWT
+JWT_KEY=
+ACCESS_TTL=15m
+REFRESH_TTL=720h
+
+# PostgreSQL
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+POSTGRES_USER=
+POSTGRES_PASSWORD=
+POSTGRES_DB=
+POSTGRES_SSLMODE=disable
+MIGRATIONS_PATH=migrations
+DB_URL=
+PG_MAX_POOL_SIZE=10
+
+# Redis
+REDIS_CONTAINER_NAME=p2pescrowservice-redis-1
+REDIS_HOST=localhost
+REDIS_PORT=6379
+REDIS_PASSWORD=
+REDIS_DB=0
+REDIS_POOL_SIZE=10
+REDIS_DIAL_TIMEOUT=5s
+REDIS_READ_TIMEOUT=3s
+REDIS_WRITE_TIMEOUT=3s
+
+==> ./.gitignore <==
+.env
+bin/
+*.exe
+pgdata/
+redisdata/
+==> ./go.mod <==
+module escrow-service
+
+go 1.26.0
+
+require (
+	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/ilyakaznacheev/cleanenv v1.5.0
+	github.com/jackc/pgx/v5 v5.12.0
+	github.com/redis/go-redis/v9 v9.24.1
+	github.com/shopspring/decimal v1.6.0
+)
+
+require (
+	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/go-chi/chi/v5 v5.5.0 // indirect
+	go.uber.org/atomic v1.12.0 // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+)
+
+require (
+	github.com/BurntSushi/toml v1.2.1 // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.3 // indirect
+	github.com/joho/godotenv v1.5.1 // indirect
+	github.com/kr/text v0.2.0 // indirect
+	github.com/rogpeppe/go-internal v1.16.0 // indirect
+	golang.org/x/crypto v0.59.0
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
+	gopkg.in/yaml.v3 v3.0.1 // indirect
+	olympos.io/encoding/edn v0.0.0-20201019073823-d3554ca0b0a3 // indirect
+)
+
+==> ./internal/config/config.go <==
+package config
+
+import (
+	"log"
+	"os"
+	"time"
+
+	"github.com/ilyakaznacheev/cleanenv"
+)
+
+type Config struct {
+	App      AppConfig
+	HTTP     HTTPConfig
+	Postgres PostgresConfig
+	JWT      JWTConfig
+	Redis    RedisConfig
+}
+
+type AppConfig struct {
+	Env string `env:"APP_ENV" env-default:"local"`
+}
+
+type HTTPConfig struct {
+	Port        string        `env:"HTTP_PORT" env-default:":8080"`
+	Timeout     time.Duration `env:"HTTP_TIMEOUT" env-default:"4s"`
+	IdleTimeout time.Duration `env:"HTTP_IDLE_TIMEOUT" env-default:"60s"`
+}
+
+type PostgresConfig struct {
+	URL         string `env:"DB_URL" env-required:"true"`
+	MaxPoolSize int32  `env:"PG_MAX_POOL_SIZE" env-default:"10"`
+}
+
+type JWTConfig struct {
+	JWTKey     string        `env:"JWT_KEY" env-required:"true"`
+	AccessTTL  time.Duration `env:"ACCESS_TTL" env-default:"15m"`
+	RefreshTTL time.Duration `env:"REFRESH_TTL" env-default:"720h"`
+}
+
+type RedisConfig struct {
+	Host         string        `env:"REDIS_HOST" env-required:"true"`
+	Port         string        `env:"REDIS_PORT" env-default:"6379"`
+	Password     string        `env:"REDIS_PASSWORD" env-required:"true"`
+	DB           int           `env:"REDIS_DB" env-default:"0"`
+	MaxPoolSize  int           `env:"REDIS_POOL_SIZE" env-default:"10"`
+	DialTimeout  time.Duration `env:"REDIS_DIAL_TIMEOUT" env-default:"5s"`
+	ReadTimeout  time.Duration `env:"REDIS_READ_TIMEOUT" env-default:"3s"`
+	WriteTimeout time.Duration `env:"REDIS_WRITE_TIMEOUT" env-default:"3s"`
+}
+
+func MustLoad() *Config {
+	var cfg Config
+	if _, err := os.Stat(".env"); err == nil {
+		if err := cleanenv.ReadConfig(".env", &cfg); err != nil {
+			log.Fatalf("cannot read .env file: %s", err)
+		}
+	} else {
+		if err := cleanenv.ReadEnv(&cfg); err != nil {
+			log.Fatalf("cannot read environment variables: %s", err)
+		}
+	}
+	return &cfg
+}
+
+==> ./internal/delivery/http/health.go <==
+package httpdelivery
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+)
+
+const healthCheckTimeout = 2 * time.Second
+
+type HealthChecker interface {
+	Ping(ctx context.Context) error
+}
+
+type HealthCheckerFunc func(ctx context.Context) error
+
+func (f HealthCheckerFunc) Ping(ctx context.Context) error {
+	return f(ctx)
+}
+
+type HealthHandler struct {
+	postgres HealthChecker
+	redis    HealthChecker
+}
+
+func NewHealthHandler(postgres, redis HealthChecker) *HealthHandler {
+	return &HealthHandler{
+		postgres: postgres,
+		redis:    redis,
+	}
+}
+
+type healthDependencies struct {
+	Postgres string `json:"postgres"`
+	Redis    string `json:"redis"`
+}
+
+type healthResponse struct {
+	Status       string             `json:"status"`
+	Dependencies healthDependencies `json:"dependencies"`
+}
+
+func (h *HealthHandler) Check(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), healthCheckTimeout)
+	defer cancel()
+
+	var (
+		pgErr    error
+		redisErr error
+		wg       sync.WaitGroup
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if h.postgres == nil {
+			pgErr = errors.New("postgres health checker is nil")
+			return
+		}
+		pgErr = h.postgres.Ping(ctx)
+	}()
+
+	go func() {
+		defer wg.Done()
+		if h.redis == nil {
+			redisErr = errors.New("redis health checker is nil")
+			return
+		}
+		redisErr = h.redis.Ping(ctx)
+	}()
+
+	wg.Wait()
+
+	deps := healthDependencies{
+		Postgres: "ok",
+		Redis:    "ok",
+	}
+	status := "ok"
+	httpStatus := http.StatusOK
+
+	if pgErr != nil {
+		log.Printf("health check failed for postgres: %v", pgErr)
+		deps.Postgres = "unavailable"
+		status = "degraded"
+		httpStatus = http.StatusServiceUnavailable
+	}
+	if redisErr != nil {
+		log.Printf("health check failed for redis: %v", redisErr)
+		deps.Redis = "unavailable"
+		status = "degraded"
+		httpStatus = http.StatusServiceUnavailable
+	}
+
+	writeJSON(w, httpStatus, healthResponse{
+		Status:       status,
+		Dependencies: deps,
+	})
+}
+
+==> ./internal/delivery/http/response.go <==
+package httpdelivery
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"escrow-service/internal/entity"
+	"escrow-service/pkg/authenticator"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+)
+
+const maxBodyBytes int64 = 1 << 20 // 1 MB
+
+var (
+	errBodyTooLarge = errors.New("request body too large")
+	errInvalidJSON  = errors.New("invalid JSON payload")
+)
+
+type errorBody struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type errorResponse struct {
+	Error errorBody `json:"error"`
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	if status == http.StatusNoContent || data == nil {
+		w.WriteHeader(status)
+		return
+	}
+
+	payload, err := json.Marshal(data)
+	if err != nil {
+		log.Printf("failed to marshal JSON response: %v", err)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		if _, writeErr := w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"internal server error"}}`)); writeErr != nil {
+			log.Printf("failed to write fallback error response: %v", writeErr)
+		}
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if _, err := w.Write(payload); err != nil {
+		log.Printf("failed to write JSON response: %v", err)
+	}
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return fmt.Errorf("empty request body: %w", errInvalidJSON)
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		var syntaxErr *json.SyntaxError
+		var unmarshalTypeErr *json.UnmarshalTypeError
+		var invalidUnmarshalErr *json.InvalidUnmarshalError
+
+		switch {
+		case errors.As(err, &maxBytesErr):
+			return fmt.Errorf("request body exceeds %d bytes: %w", maxBodyBytes, errBodyTooLarge)
+		case errors.As(err, &invalidUnmarshalErr):
+			return err
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return err
+		case errors.As(err, &syntaxErr):
+			return fmt.Errorf("malformed JSON at offset %d: %w", syntaxErr.Offset, errInvalidJSON)
+		case errors.Is(err, io.ErrUnexpectedEOF):
+			return fmt.Errorf("malformed JSON: %w", errInvalidJSON)
+		case errors.Is(err, io.EOF):
+			return fmt.Errorf("request body must not be empty: %w", errInvalidJSON)
+		case errors.As(err, &unmarshalTypeErr):
+			return fmt.Errorf("invalid value type for field %q: %w", unmarshalTypeErr.Field, errInvalidJSON)
+		case strings.HasPrefix(err.Error(), "json: unknown field "):
+			return fmt.Errorf("%s: %w", err.Error(), errInvalidJSON)
+		default:
+			return fmt.Errorf("decode JSON failed: %w", errInvalidJSON)
+		}
+	}
+
+	var extra struct{}
+	if err := dec.Decode(&extra); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return fmt.Errorf("request body exceeds %d bytes: %w", maxBodyBytes, errBodyTooLarge)
+		}
+		if !errors.Is(err, io.EOF) {
+			return fmt.Errorf("request body must contain a single JSON object: %w", errInvalidJSON)
+		}
+	} else {
+		return fmt.Errorf("request body must contain a single JSON object: %w", errInvalidJSON)
+	}
+
+	return nil
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, errorResponse{
+		Error: errorBody{
+			Code:    code,
+			Message: message,
+		},
+	})
+}
+
+func handleError(w http.ResponseWriter, err error) {
+	if err == nil {
+		return
+	}
+
+	switch {
+	case errors.Is(err, errBodyTooLarge):
+		writeError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body too large")
+	case errors.Is(err, errInvalidJSON):
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+	case errors.Is(err, entity.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid input")
+	case errors.Is(err, entity.ErrSelfDeal):
+		writeError(w, http.StatusBadRequest, "SELF_DEAL", "cannot create a deal with yourself")
+	case errors.Is(err, entity.ErrInvalidLogin):
+		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid email or password")
+	case errors.Is(err, authenticator.ErrExpiredToken):
+		writeError(w, http.StatusUnauthorized, "TOKEN_EXPIRED", "token has expired")
+	case errors.Is(err, authenticator.ErrInvalidToken),
+		errors.Is(err, authenticator.ErrInvalidMethod),
+		errors.Is(err, entity.ErrInvalidTokenType),
+		errors.Is(err, entity.ErrTokenRevoked):
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid or revoked token")
+	case errors.Is(err, entity.ErrAccessDenied):
+		writeError(w, http.StatusForbidden, "ACCESS_DENIED", "access denied")
+	case errors.Is(err, entity.ErrUserNotFound):
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "user not found")
+	case errors.Is(err, entity.ErrWalletNotFound):
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "wallet not found")
+	case errors.Is(err, entity.ErrDealNotFound):
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "deal not found")
+	case errors.Is(err, entity.ErrUserAlreadyExists):
+		writeError(w, http.StatusConflict, "USER_ALREADY_EXISTS", "user already exists")
+	case errors.Is(err, entity.ErrInvalidDealStatus):
+		writeError(w, http.StatusConflict, "INVALID_DEAL_STATUS", "invalid deal status for this operation")
+	case errors.Is(err, entity.ErrResourceLocked):
+		writeError(w, http.StatusConflict, "RESOURCE_LOCKED", "resource is currently locked")
+	case errors.Is(err, entity.ErrIdempotencyInProgress):
+		writeError(w, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "request is already in progress")
+	case errors.Is(err, entity.ErrInsufficientFunds):
+		writeError(w, http.StatusUnprocessableEntity, "INSUFFICIENT_FUNDS", "insufficient funds")
+	case errors.Is(err, entity.ErrIdempotencyMismatch):
+		writeError(w, http.StatusUnprocessableEntity, "IDEMPOTENCY_MISMATCH", "idempotency key reused with different request")
+	default:
+		log.Printf("internal server error: %v", err)
+		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
+	}
+}
+
+==> ./internal/delivery/http/router.go <==
+package httpdelivery
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+)
+
+type RouterDeps struct {
+	Health *HealthHandler
+}
+
+func NewRouter(deps RouterDeps) http.Handler {
+	r := chi.NewRouter()
+
+	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "route not found")
+	})
+
+	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+	})
+
+	if deps.Health != nil {
+		r.Get("/health", deps.Health.Check)
+	}
+
+	return r
+}
+
+==> ./internal/delivery/http/server.go <==
+package httpdelivery
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	defaultReadHeaderTimeout = 5 * time.Second
+	defaultMaxHeaderBytes    = 1 << 20 // 1 MB
+)
+
+type ServerConfig struct {
+	Addr              string
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+	MaxHeaderBytes    int
+}
+
+type Server struct {
+	httpServer *http.Server
+}
+
+func NewServer(cfg ServerConfig, handler http.Handler) *Server {
+	readHeaderTimeout := cfg.ReadHeaderTimeout
+	if readHeaderTimeout <= 0 {
+		readHeaderTimeout = defaultReadHeaderTimeout
+		if cfg.ReadTimeout > 0 && cfg.ReadTimeout < readHeaderTimeout {
+			readHeaderTimeout = cfg.ReadTimeout
+		}
+	}
+
+	maxHeaderBytes := cfg.MaxHeaderBytes
+	if maxHeaderBytes <= 0 {
+		maxHeaderBytes = defaultMaxHeaderBytes
+	}
+
+	return &Server{
+		httpServer: &http.Server{
+			Addr:              normalizeAddr(cfg.Addr),
+			Handler:           handler,
+			ReadHeaderTimeout: readHeaderTimeout,
+			ReadTimeout:       cfg.ReadTimeout,
+			WriteTimeout:      cfg.WriteTimeout,
+			IdleTimeout:       cfg.IdleTimeout,
+			MaxHeaderBytes:    maxHeaderBytes,
+		},
+	}
+}
+
+func normalizeAddr(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ":8080"
+	}
+	if !strings.Contains(addr, ":") {
+		return ":" + addr
+	}
+	return addr
+}
+
+func (s *Server) Addr() string {
+	return s.httpServer.Addr
+}
+
+func (s *Server) Run() error {
+	if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("http server listen and serve: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) Shutdown(ctx context.Context) error {
+	if err := s.httpServer.Shutdown(ctx); err != nil {
+		return fmt.Errorf("http server shutdown: %w", err)
+	}
+	return nil
+}
+
+==> ./internal/entity/deal.go <==
+package entity
+
+import (
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+type DealStatus string
+
+const (
+	DealStatusCreated   DealStatus = "created"
+	DealStatusCompleted DealStatus = "completed"
+	DealStatusFunded    DealStatus = "funded"
+	DealStatusCanceled  DealStatus = "canceled"
+	DealStatusDisputed  DealStatus = "disputed"
+)
+
+type Deal struct {
+	ID          int64           `json:"id"`
+	BuyerID     int64           `json:"buyer_id"`
+	SellerID    int64           `json:"seller_id"`
+	Amount      decimal.Decimal `json:"amount"`
+	Currency    string          `json:"currency"`
+	Status      DealStatus      `json:"status"`
+	Description string          `json:"description"`
+	CreatedAt   time.Time       `json:"created_at"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+}
+
+==> ./internal/entity/errors.go <==
+package entity
+
+import "errors"
+
+var (
+	ErrUserNotFound          = errors.New("user not found")
+	ErrUserAlreadyExists     = errors.New("user already exists")
+	ErrWalletNotFound        = errors.New("wallet not found")
+	ErrInvalidInput          = errors.New("invalid input")
+	ErrInvalidLogin          = errors.New("invalid login")
+	ErrInvalidTokenType      = errors.New("invalid token type")
+	ErrDealNotFound          = errors.New("deal not found")
+	ErrInsufficientFunds     = errors.New("insufficient balance")
+	ErrInvalidDealStatus     = errors.New("invalid deal status")
+	ErrSelfDeal              = errors.New("self deal attempt")
+	ErrAccessDenied          = errors.New("access denied")
+	ErrResourceLocked        = errors.New("resource locked")
+	ErrIdempotencyInProgress = errors.New("idempotency in progress")
+	ErrIdempotencyMismatch   = errors.New("idempotency mismatch")
+	ErrTokenRevoked          = errors.New("token revoked")
+)
+
+==> ./internal/entity/idempotency.go <==
+package entity
+
+import "time"
+
+type IdempotencyStatus string
+
+const (
+	IdempotencyStatusProcessing IdempotencyStatus = "processing"
+	IdempotencyStatusCompleted  IdempotencyStatus = "completed"
+)
+
+type IdempotencyRecord struct {
+	Status       IdempotencyStatus `json:"status"`
+	RequestHash  string            `json:"request_hash"`
+	StatusCode   int               `json:"status_code"`
+	ResponseBody string            `json:"response_body"`
+	CreatedAt    time.Time         `json:"created_at"`
+}
+
+
+
+==> ./internal/entity/user.go <==
+package entity
+
+import "time"
+
+
+type User struct {
+	ID 			 int64		`json:"id"`
+	UserName 	 string 	`json:"username"`
+	Email  	 	 string 	`json:"email"`
+	PasswordHash string 	`json:"-"`
+	CreatedAt	 time.Time	`json:"created_at"`
+	UpdatedAt	 time.Time	`json:"updated_at"`
+}
+==> ./internal/entity/wallet.go <==
+package entity
+
+import (
+	"time"
+	"github.com/shopspring/decimal"
+)
+
+
+type Wallet struct {
+	ID 				int64			`json:"id"`
+	UserID			int64			`json:"user_id"`
+	Balance			decimal.Decimal	`json:"balance"`	
+	FrozenBalance 	decimal.Decimal `json:"frozen_balance"`
+	Currency 		string			`json:"currency"`
+	CreatedAt	 	time.Time		`json:"created_at"`
+	UpdatedAt	 	time.Time		`json:"updated_at"`
+}
+==> ./internal/repository/pgrepo/deal.go <==
+package pgrepo
+
+import (
+	"context"
+	"errors"
+	"escrow-service/internal/entity"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type DealRepo struct {
+	connPool *pgxpool.Pool
+}
+
+func NewDealRepo(pool *pgxpool.Pool) *DealRepo {
+	return &DealRepo{
+		connPool: pool,
+	}
+}
+
+func (r *DealRepo) Create(ctx context.Context, deal *entity.Deal) error {
+	query := `INSERT INTO escrow.deals (buyer_id, seller_id, amount, description)
+				VALUES ($1, $2, $3, $4)
+				RETURNING id, currency, status, created_at, updated_at; 
+	`
+
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, deal.BuyerID, deal.SellerID, deal.Amount, deal.Description).Scan(&deal.ID, &deal.Currency, &deal.Status, &deal.CreatedAt, &deal.UpdatedAt); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			return fmt.Errorf("deal creation failed: %w", entity.ErrUserNotFound)
+		}
+		return fmt.Errorf("deal creation failed: %w", err)
+	}
+
+	return nil
+}
+
+func (r *DealRepo) GetByID(ctx context.Context, id int64) (*entity.Deal, error) {
+	query := `SELECT id, buyer_id, seller_id, amount, currency, status, description, created_at, updated_at FROM escrow.deals WHERE id = $1`
+	d := &entity.Deal{}
+
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, id).Scan(&d.ID, &d.BuyerID, &d.SellerID, &d.Amount, &d.Currency, &d.Status, &d.Description, &d.CreatedAt, &d.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, entity.ErrDealNotFound
+		}
+		return nil, fmt.Errorf("get deal by id: %w", err)
+	}
+	return d, nil
+}
+
+func (r *DealRepo) GetByIDForUpdate(ctx context.Context, id int64) (*entity.Deal, error) {
+	query := `SELECT id, buyer_id, seller_id, amount, currency, status, description, created_at, updated_at FROM escrow.deals WHERE id = $1 FOR UPDATE;`
+	d := &entity.Deal{}
+
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, id).Scan(&d.ID, &d.BuyerID, &d.SellerID, &d.Amount, &d.Currency, &d.Status, &d.Description, &d.CreatedAt, &d.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, entity.ErrDealNotFound
+		}
+		return nil, fmt.Errorf("get deal by id for update: %w", err)
+	}
+	return d, nil
+}
+
+func (r *DealRepo) UpdateStatus(ctx context.Context, id int64, status entity.DealStatus) (time.Time, error) {
+	query := `UPDATE escrow.deals
+			  SET
+			  	status = $1, updated_at = NOW()
+				WHERE id = $2
+				RETURNING updated_at`
+
+	var updatedAt time.Time
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, status, id).Scan(&updatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return time.Time{}, entity.ErrDealNotFound
+		}
+		return time.Time{}, fmt.Errorf("failed updated status: %w", err)
+	}
+	return updatedAt, nil
+}
+
+func (r *DealRepo) ListByUserID(ctx context.Context, userID int64) ([]*entity.Deal, error) {
+	query := `SELECT id, buyer_id, seller_id, amount, currency, status, description, created_at, updated_at 
+				FROM escrow.deals 
+				WHERE buyer_id = $1 OR seller_id = $1 
+				ORDER BY created_at DESC`
+
+	rows, err := ExtractTx(ctx, r.connPool).Query(ctx, query, userID)
+	if err != nil {
+		return nil, fmt.Errorf("query error: %w", err)
+	}
+
+	defer rows.Close()
+
+	dealList := make([]*entity.Deal, 0)
+
+	for rows.Next() {
+		d := &entity.Deal{}
+		if err := rows.Scan(&d.ID, &d.BuyerID, &d.SellerID, &d.Amount, &d.Currency, &d.Status, &d.Description, &d.CreatedAt, &d.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan error: %w", err)
+		}
+		dealList = append(dealList, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rows iteration error: %w", err)
+	}
+	return dealList, nil
+}
+==> ./internal/repository/pgrepo/tx.go <==
+package pgrepo
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type txKey struct{}
+
+type Querier interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+type TxManager struct {
+	connPool *pgxpool.Pool
+}
+
+func NewTxManager(conn *pgxpool.Pool) *TxManager {
+	return &TxManager{
+		connPool: conn,
+	}
+}
+
+func (m *TxManager) WithinTransaction(ctx context.Context, fn func(ctx context.Context) error) error {
+	tx, err := m.connPool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("unsuccessful creation begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	txCtx := context.WithValue(ctx, txKey{}, tx)
+	if err := fn(txCtx); err != nil {
+		return fmt.Errorf("error occurred within transaction: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("error commit: %w", err)
+	}
+	return nil
+}
+
+func ExtractTx(ctx context.Context, defaultPool *pgxpool.Pool) Querier {
+	if tx, ok := ctx.Value(txKey{}).(pgx.Tx); ok {
+		return tx
+	}
+	return defaultPool
+}
+
+==> ./internal/repository/pgrepo/user.go <==
+package pgrepo
+
+import (
+	"context"
+	"errors"
+	"escrow-service/internal/entity"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type UserRepo struct {
+	connPool *pgxpool.Pool
+}
+
+func NewUserRepo(pool *pgxpool.Pool) *UserRepo {
+	return &UserRepo{
+		connPool: pool,
+	}
+}
+
+func (r *UserRepo) Create(ctx context.Context, user *entity.User) error {
+	query := `INSERT INTO escrow.users (Username, Email, Password_hash)
+			  VALUES ($1, $2, $3)
+			  RETURNING id, created_at, updated_at;
+	`
+
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, user.UserName, user.Email, user.PasswordHash).Scan(&user.ID, &user.CreatedAt, &user.UpdatedAt); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return fmt.Errorf("user creation failed: %w", entity.ErrUserAlreadyExists)
+		}
+		return fmt.Errorf("user creation failed: %w", err)
+	}
+
+	return nil
+}
+
+func (r *UserRepo) GetByEmail(ctx context.Context, email string) (*entity.User, error) {
+	query := `SELECT id, userName, email, password_hash, created_at, updated_at FROM escrow.users WHERE email = $1`
+	u := &entity.User{}
+
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, email).Scan(&u.ID, &u.UserName, &u.Email, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, entity.ErrUserNotFound
+		}
+		return nil, fmt.Errorf("get user by email: %w", err)
+
+	}
+	return u, nil
+}
+
+func (r *UserRepo) GetByID(ctx context.Context, id int64) (*entity.User, error) {
+	query := `SELECT id, userName, email, password_hash, created_at, updated_at FROM escrow.users WHERE id = $1`
+	u := &entity.User{}
+
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, id).Scan(&u.ID, &u.UserName, &u.Email, &u.PasswordHash, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, entity.ErrUserNotFound
+		}
+		return nil, fmt.Errorf("get user by id: %w", err)
+
+	}
+	return u, nil
+
+}
+
+==> ./internal/repository/pgrepo/wallet.go <==
+package pgrepo
+
+import (
+	"context"
+	"errors"
+	"escrow-service/internal/entity"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type WalletRepo struct {
+	connPool *pgxpool.Pool
+}
+
+func NewWalletRepo(conn *pgxpool.Pool) *WalletRepo {
+	return &WalletRepo{
+		connPool: conn,
+	}
+}
+
+func (r *WalletRepo) Create(ctx context.Context, wallet *entity.Wallet) error {
+	query := `INSERT INTO escrow.wallets (user_id, balance, frozen_balance)
+			  VALUES ($1, $2, $3)
+			  RETURNING id, currency, created_at, updated_at;			
+	`
+
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, wallet.UserID, wallet.Balance, wallet.FrozenBalance).Scan(&wallet.ID, &wallet.Currency, &wallet.CreatedAt, &wallet.UpdatedAt); err != nil {
+		return fmt.Errorf("not created wallet: %w", err)
+	}
+
+	return nil
+}
+
+func (r *WalletRepo) GetByUserID(ctx context.Context, userID int64) (*entity.Wallet, error) {
+	query := `SELECT id, user_id, balance, frozen_balance, currency, created_at, updated_at FROM escrow.wallets WHERE user_id = $1`
+	w := &entity.Wallet{}
+
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, userID).Scan(&w.ID, &w.UserID, &w.Balance, &w.FrozenBalance, &w.Currency, &w.CreatedAt, &w.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, entity.ErrWalletNotFound
+		}
+		return nil, fmt.Errorf("get wallet by user_id: %w", err)
+	}
+	return w, nil
+}
+
+func (r *WalletRepo) GetByUserIDForUpdate(ctx context.Context, userID int64) (*entity.Wallet, error) {
+	query := `SELECT id, user_id, balance, frozen_balance, currency, created_at, updated_at FROM escrow.wallets WHERE user_id = $1  FOR UPDATE;`
+	w := &entity.Wallet{}
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, userID).Scan(&w.ID, &w.UserID, &w.Balance, &w.FrozenBalance, &w.Currency, &w.CreatedAt, &w.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, entity.ErrWalletNotFound
+		}
+		return nil, fmt.Errorf("get wallet by user_id for update: %w", err)
+	}
+	return w, nil
+}
+
+func (r *WalletRepo) Update(ctx context.Context, wallet *entity.Wallet) error {
+	query := `UPDATE escrow.wallets
+			  SET 
+			  	balance = $1,
+			  	frozen_balance = $2,		
+			  	updated_at = NOW()
+			  WHERE user_id = $3
+			  RETURNING updated_at`
+			  
+	if err := ExtractTx(ctx, r.connPool).QueryRow(ctx, query, wallet.Balance, wallet.FrozenBalance, wallet.UserID).Scan(&wallet.UpdatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return entity.ErrWalletNotFound
+		}
+		return fmt.Errorf("not update wallet: %w", err)
+	}
+	return nil
+}
+
+==> ./internal/repository/redisrepo/idempotency.go <==
+package redisrepo
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"escrow-service/internal/entity"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type IdempotencyStore struct {
+	client *redis.Client
+}
+
+func NewIdempotencyStore(client *redis.Client) *IdempotencyStore {
+	return &IdempotencyStore{
+		client: client,
+	}
+}
+
+func (i *IdempotencyStore) Acquire(ctx context.Context, key, requestHash string, processingTTL time.Duration) (*entity.IdempotencyRecord, bool, error) {
+	if key == "" || requestHash == "" {
+		return nil, false, entity.ErrInvalidInput
+	}
+	if processingTTL <= 0 {
+		return nil, false, entity.ErrInvalidInput
+	}
+
+	idemRecord := entity.IdempotencyRecord{}
+	idemRecord.Status = entity.IdempotencyStatusProcessing
+	idemRecord.RequestHash = requestHash
+	idemRecord.CreatedAt = time.Now().UTC()
+
+	encoded, err := json.Marshal(idemRecord)
+	if err != nil {
+		return nil, false, fmt.Errorf("marshal idempotency record: %w", err)
+	}
+
+	acquired, err := i.client.SetNX(ctx, key, encoded, processingTTL).Result()
+	if err != nil {
+		return nil, false, fmt.Errorf("set nx: %w", err)
+	}
+	if acquired {
+		return nil, true, nil
+	}
+
+	decoded, err := i.client.Get(ctx, key).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, false, entity.ErrIdempotencyInProgress
+	} else if err != nil {
+		return nil, false, fmt.Errorf("failed to read the current value: %w", err)
+	}
+
+	var existing entity.IdempotencyRecord
+	if err := json.Unmarshal(decoded, &existing); err != nil {
+		return nil, false, fmt.Errorf("failed to unmarshal existing idempotency record: %w", err)
+	}
+	if existing.RequestHash != requestHash {
+		return nil, false, entity.ErrIdempotencyMismatch
+	}
+	if existing.Status == entity.IdempotencyStatusProcessing {
+		return nil, false, entity.ErrIdempotencyInProgress
+	}
+	if existing.Status != entity.IdempotencyStatusCompleted {
+		return nil, false, fmt.Errorf("unknown idempotency status: %s", existing.Status)
+	}
+	return &existing, false, nil
+}
+
+func (i *IdempotencyStore) Complete(ctx context.Context, key string, record *entity.IdempotencyRecord, completedTTL time.Duration) error {
+	if key == "" || record == nil || record.RequestHash == "" {
+		return entity.ErrInvalidInput
+	}
+	if completedTTL <= 0 {
+		return entity.ErrInvalidInput
+	}
+
+	record.Status = entity.IdempotencyStatusCompleted
+	if record.CreatedAt.IsZero() {
+		record.CreatedAt = time.Now().UTC()
+	}
+
+	encoded, err := json.Marshal(record)
+	if err != nil {
+		return fmt.Errorf("marshal idempotency record: %w", err)
+	}
+
+	if err := i.client.Set(ctx, key, encoded, completedTTL).Err(); err != nil {
+		return fmt.Errorf("failed to set idempotency record: %w", err)
+	}
+
+	return nil
+}
+
+func (i *IdempotencyStore) Delete(ctx context.Context, key string) error {
+	if key == "" {
+		return entity.ErrInvalidInput
+	}
+
+	if err := i.client.Del(ctx, key).Err(); err != nil {
+		return fmt.Errorf("failed to delete idempotency record: %w", err)
+	}
+	return nil
+}
+
+==> ./internal/repository/redisrepo/locker.go <==
+package redisrepo
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"escrow-service/internal/entity"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+var ErrLockNotHeld = errors.New("lock not held")
+
+type Locker struct {
+	client *redis.Client
+	script *redis.Script
+}
+
+func NewLocker(client *redis.Client) *Locker {
+	return &Locker{
+		client: client,
+		script: redis.NewScript(`
+			if redis.call("GET", KEYS[1]) == ARGV[1] then
+				return redis.call("DEL", KEYS[1])
+			else
+				return 0
+			end
+		`),
+	}
+}
+
+func (l *Locker) Acquire(ctx context.Context, key string, ttl time.Duration) (string, error) {
+	if key == "" {
+		return "", entity.ErrInvalidInput
+	}
+	if ttl <= 0 {
+		return "", entity.ErrInvalidInput
+	}
+
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("not create crypto token: %w", err)
+	}
+	ownerToken := hex.EncodeToString(b)
+
+	acquired, err := l.client.SetNX(ctx, key, ownerToken, ttl).Result()
+	if err != nil {
+		return "", fmt.Errorf("failed to acquire lock: %w", err)
+	}
+	if !acquired {
+		return "", entity.ErrResourceLocked
+	}
+	return ownerToken, nil
+}
+
+func (l *Locker) Release(ctx context.Context, key, token string) error {
+	if key == "" || token == "" {
+		return entity.ErrInvalidInput
+	}
+
+	num, err := l.script.Run(ctx, l.client, []string{key}, token).Int64()
+	if err != nil {
+		return fmt.Errorf("failed to release lock: %w", err)
+	}
+	if num == 0 {
+		return ErrLockNotHeld
+	}
+	return nil
+}
+
+==> ./internal/repository/redisrepo/refresh_token.go <==
+package redisrepo
+
+import (
+	"context"
+	"errors"
+	"escrow-service/internal/entity"
+	"fmt"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+type RefreshTokenStore struct {
+	client *redis.Client
+}
+
+func NewRefreshTokenStore(client *redis.Client) *RefreshTokenStore {
+	return &RefreshTokenStore{
+		client: client,
+	}
+}
+
+func (t *RefreshTokenStore) refreshTokenKey(jti string) string {
+	return "refresh:" + jti
+}
+
+func (t *RefreshTokenStore) Save(ctx context.Context, jti string, userID int64, ttl time.Duration) error {
+	if jti == "" || userID <= 0 || ttl <= 0 {
+		return entity.ErrInvalidInput
+	}
+
+	err := t.client.Set(ctx, t.refreshTokenKey(jti), userID, ttl).Err()
+	if err != nil {
+		return fmt.Errorf("failed to save refresh token: %w", err)
+	}
+	return nil
+}
+
+func (t *RefreshTokenStore) Consume(ctx context.Context, jti string) (int64, error) {
+	if jti == "" {
+		return 0, entity.ErrInvalidInput
+	}
+
+	userID, err := t.client.GetDel(ctx, t.refreshTokenKey(jti)).Int64()
+	if errors.Is(err, redis.Nil) {
+		return 0, entity.ErrTokenRevoked
+	} else if err != nil {
+		return 0, fmt.Errorf("failed to consume refresh token: %w", err)
+	}
+	return userID, nil
+}
+
+func (t *RefreshTokenStore) Delete(ctx context.Context, jti string) error {
+	if jti == "" {
+		return entity.ErrInvalidInput
+	}
+
+	key := t.refreshTokenKey(jti)
+	if err := t.client.Del(ctx, key).Err(); err != nil {
+		return fmt.Errorf("failed to delete refresh token: %w", err)
+	}
+	return nil
+}
+
+==> ./internal/usecase/auth.go <==
+package usecase
+
+import (
+	"context"
+	"errors"
+	"escrow-service/internal/entity"
+	"escrow-service/pkg/authenticator"
+	"escrow-service/pkg/hasher"
+	"fmt"
+	"net/mail"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/shopspring/decimal"
+)
+
+type UserRepository interface {
+	Create(ctx context.Context, user *entity.User) error
+	GetByEmail(ctx context.Context, email string) (*entity.User, error)
+	GetByID(ctx context.Context, id int64) (*entity.User, error)
+}
+
+type WalletRepository interface {
+	Create(ctx context.Context, wallet *entity.Wallet) error
+}
+
+type TxManager interface {
+	WithinTransaction(ctx context.Context, fn func(ctx context.Context) error) error
+}
+
+type PasswordHasher interface {
+	GeneratePasswordHash(password string) (string, error)
+	PasswordCheck(hashPass string, pass string) error
+}
+
+type TokenManager interface {
+	GenerateAccessToken(userID int64) (string, error)
+	GenerateRefreshToken(userID int64) (token string, jti string, err error)
+	ParseToken(strToken string) (*authenticator.Claims, error)
+	RefreshTTL() time.Duration
+}
+
+type RefreshTokenStore interface {
+	Save(ctx context.Context, jti string, userID int64, ttl time.Duration) error
+	Consume(ctx context.Context, jti string) (int64, error)
+	Delete(ctx context.Context, jti string) error
+}
+
+type AuthUsecase struct {
+	users         UserRepository
+	wallets       WalletRepository
+	tx            TxManager
+	hasher        PasswordHasher
+	tokens        TokenManager
+	refreshTokens RefreshTokenStore
+}
+
+func NewAuthUsecase(
+	users UserRepository,
+	wallets WalletRepository,
+	tx TxManager,
+	hasher PasswordHasher,
+	tokens TokenManager,
+	refreshTokens RefreshTokenStore,
+) *AuthUsecase {
+	return &AuthUsecase{
+		users:         users,
+		wallets:       wallets,
+		tx:            tx,
+		hasher:        hasher,
+		tokens:        tokens,
+		refreshTokens: refreshTokens,
+	}
+}
+
+type RegisterInput struct {
+	Username string
+	Email    string
+	Password string
+}
+
+type LoginInput struct {
+	Email    string
+	Password string
+}
+
+type AuthOutput struct {
+	User         *entity.User
+	AccessToken  string
+	RefreshToken string
+}
+
+func (u *AuthUsecase) Register(ctx context.Context, reg RegisterInput) (*AuthOutput, error) {
+	username := reg.Username
+	email := reg.Email
+	password := reg.Password
+
+	username = strings.TrimSpace(username)
+	if utf8.RuneCountInString(username) < 3 || utf8.RuneCountInString(username) > 50 {
+		return nil, fmt.Errorf("username short or long: %w", entity.ErrInvalidInput)
+	}
+
+	email = strings.TrimSpace(email)
+	email = strings.ToLower(email)
+	if utf8.RuneCountInString(email) < 5 || utf8.RuneCountInString(email) > 150 {
+		return nil, fmt.Errorf("email short or long: %w", entity.ErrInvalidInput)
+	}
+	address, err := mail.ParseAddress(email)
+	if err != nil {
+		return nil, fmt.Errorf("err parse address: %w", entity.ErrInvalidInput)
+	}
+	if address.Address != email {
+		return nil, entity.ErrInvalidInput
+	}
+
+	if len(password) > 72 || utf8.RuneCountInString(password) < 8 {
+		return nil, fmt.Errorf("password incorrect: %w", entity.ErrInvalidInput)
+	}
+
+	passwordHash, err := u.hasher.GeneratePasswordHash(password)
+	if err != nil {
+		return nil, fmt.Errorf("generated password failed: %w", err)
+	}
+
+	user := &entity.User{
+		UserName:     username,
+		Email:        email,
+		PasswordHash: passwordHash,
+	}
+
+	if err := u.tx.WithinTransaction(ctx, 
+		func(txCtx context.Context) error {
+			if err := u.users.Create(txCtx, user); err != nil {
+				return fmt.Errorf("user creation failed: %w", err)
+			}
+
+			wallet := &entity.Wallet{
+				UserID:        user.ID,
+				Balance:       decimal.Zero,
+				FrozenBalance: decimal.Zero,
+			}
+
+			if err := u.wallets.Create(txCtx, wallet); err != nil {
+				return fmt.Errorf("wallet creation failed: %w", err)
+			}
+
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("transaction failed: %w", err)
+	}
+
+	return u.issueTokens(ctx, user)
+}
+
+func (u *AuthUsecase) issueTokens(ctx context.Context, user *entity.User) (*AuthOutput, error) {
+	accessToken, err := u.tokens.GenerateAccessToken(user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("generate access token failed: %w", err)
+	}
+	refreshToken, jti, err := u.tokens.GenerateRefreshToken(user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("generate refresh token failed: %w", err)
+	}
+	if err := u.refreshTokens.Save(ctx, jti, user.ID, u.tokens.RefreshTTL()); err != nil {
+		return nil, fmt.Errorf("save refresh token failed: %w", err)
+	}
+
+	return &AuthOutput{
+		User:         user,
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+	}, nil
+}
+
+func (u *AuthUsecase) Login(ctx context.Context, input LoginInput) (*AuthOutput, error) {
+	password := input.Password
+	email := input.Email
+	email = strings.TrimSpace(email)
+	email = strings.ToLower(email)
+
+	if email == "" || password == "" {
+		return nil, entity.ErrInvalidInput
+	}
+
+	user, err := u.users.GetByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, entity.ErrUserNotFound) {
+			return nil, entity.ErrInvalidLogin
+		}
+		return nil, fmt.Errorf("user get by email: %w", err)
+	}
+
+	if err := u.hasher.PasswordCheck(user.PasswordHash, password); errors.Is(err, hasher.ErrPassIncorrect) {
+		return nil, entity.ErrInvalidLogin
+	} else if err != nil {
+		return nil, fmt.Errorf("password check: %w", err)
+	}
+
+	return u.issueTokens(ctx, user)
+}
+
+func (u *AuthUsecase) Refresh(ctx context.Context, refreshToken string) (*AuthOutput, error) {
+	refreshToken = strings.TrimSpace(refreshToken)
+	if refreshToken == "" {
+		return nil, entity.ErrInvalidInput
+	}
+
+	claims, err := u.tokens.ParseToken(refreshToken)
+	if err != nil {
+		return nil, fmt.Errorf("err token: %w", err)
+	}
+	if claims.Type != authenticator.TokenTypeRefresh {
+		return nil, entity.ErrInvalidTokenType
+	}
+	if claims.ID == "" {
+		return nil, authenticator.ErrInvalidToken
+	}
+
+	user, err := u.users.GetByID(ctx, claims.UserID)
+	if err != nil {
+		return nil, fmt.Errorf("err get by id: %w", err)
+	}
+
+	storedUserID, err := u.refreshTokens.Consume(ctx, claims.ID)
+	if err != nil {
+		return nil, fmt.Errorf("consume refresh token failed: %w", err)
+	}
+	if storedUserID != user.ID {
+		return nil, entity.ErrTokenRevoked
+	}
+
+	return u.issueTokens(ctx, user)
+}
+
+func (u *AuthUsecase) Logout(ctx context.Context, refreshToken string) error {
+	refreshToken = strings.TrimSpace(refreshToken)
+	if refreshToken == "" {
+		return entity.ErrInvalidInput
+	}
+
+	claims, err := u.tokens.ParseToken(refreshToken)
+	if err != nil {
+		if errors.Is(err, authenticator.ErrExpiredToken) {
+			return nil
+		}
+		return fmt.Errorf("err token: %w", err)
+	}
+	if claims.Type != authenticator.TokenTypeRefresh {
+		return entity.ErrInvalidTokenType
+	}
+	if claims.ID == "" {
+		return authenticator.ErrInvalidToken
+	}
+
+	if err := u.refreshTokens.Delete(ctx, claims.ID); err != nil {
+		return fmt.Errorf("delete refresh token failed: %w", err)
+	}
+
+	return nil
+}
+
+==> ./internal/usecase/deal.go <==
+package usecase
+
+import (
+	"context"
+	"escrow-service/internal/entity"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/shopspring/decimal"
+)
+
+type DealRepository interface {
+	Create(ctx context.Context, deal *entity.Deal) error
+	GetByID(ctx context.Context, id int64) (*entity.Deal, error)
+	GetByIDForUpdate(ctx context.Context, id int64) (*entity.Deal, error)
+	UpdateStatus(ctx context.Context, id int64, status entity.DealStatus) (time.Time, error)
+	ListByUserID(ctx context.Context, userID int64) ([]*entity.Deal, error)
+}
+
+type DealWalletRepository interface {
+	GetByUserIDForUpdate(ctx context.Context, userID int64) (*entity.Wallet, error)
+	Update(ctx context.Context, wallet *entity.Wallet) error
+}
+
+type Locker interface {
+	Acquire(ctx context.Context, key string, ttl time.Duration) (string, error)
+	Release(ctx context.Context, key, token string) error
+}
+
+type DealUsecase struct {
+	deals   DealRepository
+	wallets DealWalletRepository
+	tx      TxManager
+	locker  Locker
+	lockTTL time.Duration
+}
+
+func NewDealUsecase(
+	deal DealRepository,
+	wallet DealWalletRepository,
+	tx TxManager,
+	locker Locker,
+	lockTTL time.Duration) *DealUsecase {
+	return &DealUsecase{
+		deals:   deal,
+		wallets: wallet,
+		tx:      tx,
+		locker:  locker,
+		lockTTL: lockTTL,
+	}
+}
+
+type CreateDealInput struct {
+	BuyerID     int64
+	SellerID    int64
+	Amount      decimal.Decimal
+	Description string
+}
+
+func (u *DealUsecase) transferFrozenToSeller(txCtx context.Context, buyerID, sellerID int64, amount decimal.Decimal) error {
+	var buyerWallet, sellerWallet *entity.Wallet
+	var err error
+
+	if buyerID == sellerID {
+		return entity.ErrSelfDeal
+	}
+	if buyerID < sellerID {
+		buyerWallet, err = u.wallets.GetByUserIDForUpdate(txCtx, buyerID)
+		if err != nil {
+			return err
+
+		}
+		sellerWallet, err = u.wallets.GetByUserIDForUpdate(txCtx, sellerID)
+		if err != nil {
+			return err
+		}
+	} else if buyerID > sellerID {
+		sellerWallet, err = u.wallets.GetByUserIDForUpdate(txCtx, sellerID)
+		if err != nil {
+			return err
+		}
+		buyerWallet, err = u.wallets.GetByUserIDForUpdate(txCtx, buyerID)
+		if err != nil {
+			return err
+		}
+	}
+	if buyerWallet.FrozenBalance.LessThan(amount) {
+		return entity.ErrInsufficientFunds
+	}
+
+	buyerWallet.FrozenBalance = buyerWallet.FrozenBalance.Sub(amount)
+	sellerWallet.Balance = sellerWallet.Balance.Add(amount)
+
+	if err := u.wallets.Update(txCtx, buyerWallet); err != nil {
+		return err
+	}
+	if err := u.wallets.Update(txCtx, sellerWallet); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (u *DealUsecase) refundFrozenToBuyer(txCtx context.Context, buyerID int64, amount decimal.Decimal) error {
+	wallet, err := u.wallets.GetByUserIDForUpdate(txCtx, buyerID)
+	if err != nil {
+		return err
+	}
+
+	if wallet.FrozenBalance.LessThan(amount) {
+		return entity.ErrInsufficientFunds
+	}
+
+	wallet.FrozenBalance = wallet.FrozenBalance.Sub(amount)
+	wallet.Balance = wallet.Balance.Add(amount)
+
+	if err := u.wallets.Update(txCtx, wallet); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (u *DealUsecase) withDealLock(ctx context.Context, dealID int64, fn func() error) error {
+	key := fmt.Sprintf("lock:deal:%d", dealID)
+
+	token, err := u.locker.Acquire(ctx, key, u.lockTTL)
+	if err != nil {
+		return fmt.Errorf("acquire deal lock: %w", err)
+	}
+
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+
+		if err := u.locker.Release(releaseCtx, key, token); err != nil {
+			log.Printf("failed to release lock %s: %v", key, err)
+		}
+	}()
+
+	return fn()
+}
+
+func (u *DealUsecase) Create(ctx context.Context, input CreateDealInput) (*entity.Deal, error) {
+	var maxDealAmount = decimal.RequireFromString("9999999999999999.99")
+
+	if input.BuyerID <= 0 || input.SellerID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+	if input.BuyerID == input.SellerID {
+		return nil, entity.ErrSelfDeal
+	}
+	if input.Amount.GreaterThan(maxDealAmount) {
+		return nil, fmt.Errorf("amount is too large: %w", entity.ErrInvalidInput)
+	}
+	if input.Amount.LessThanOrEqual(decimal.Zero) || !input.Amount.Equal(input.Amount.Round(2)) {
+		return nil, fmt.Errorf("amount is less than zero or contains decimal numbers: %w", entity.ErrInvalidInput)
+	}
+
+	description := strings.TrimSpace(input.Description)
+
+	if utf8.RuneCountInString(description) > 1000 {
+		return nil, fmt.Errorf("description is too long(>1000): %w", entity.ErrInvalidInput)
+	}
+
+	deal := &entity.Deal{
+		BuyerID:     input.BuyerID,
+		SellerID:    input.SellerID,
+		Amount:      input.Amount,
+		Description: description,
+	}
+
+	if err := u.deals.Create(ctx, deal); err != nil {
+		return nil, fmt.Errorf("not create deals: %w", err)
+	}
+
+	return deal, nil
+}
+
+func (u *DealUsecase) Fund(ctx context.Context, dealID, userID int64) (*entity.Deal, error) {
+	var result *entity.Deal
+	if dealID <= 0 || userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
+				return err
+			}
+			if deal.BuyerID != userID {
+				return entity.ErrAccessDenied
+			}
+			if deal.Status != entity.DealStatusCreated {
+				return entity.ErrInvalidDealStatus
+			}
+
+			wallet, err := u.wallets.GetByUserIDForUpdate(txCtx, deal.BuyerID)
+			if err != nil {
+				return err
+			}
+
+			if wallet.Balance.LessThan(deal.Amount) {
+				return entity.ErrInsufficientFunds
+			}
+
+			wallet.Balance = wallet.Balance.Sub(deal.Amount)
+			wallet.FrozenBalance = wallet.FrozenBalance.Add(deal.Amount)
+
+			if err := u.wallets.Update(txCtx, wallet); err != nil {
+				return err
+			}
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, entity.DealStatusFunded)
+			if err != nil {
+				return err
+			}
+
+			deal.Status = entity.DealStatusFunded
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
+	}); err != nil {
+		return nil, fmt.Errorf("fund failed: %w", err)
+	}
+	return result, nil
+}
+
+func (u *DealUsecase) Complete(ctx context.Context, dealID, userID int64) (*entity.Deal, error) {
+	var result *entity.Deal
+	if dealID <= 0 || userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
+				return err
+			}
+			if deal.BuyerID != userID {
+				return entity.ErrAccessDenied
+			}
+			if deal.Status != entity.DealStatusFunded {
+				return entity.ErrInvalidDealStatus
+			}
+
+			if err := u.transferFrozenToSeller(txCtx, deal.BuyerID, deal.SellerID, deal.Amount); err != nil {
+				return err
+			}
+
+			deal.Status = entity.DealStatusCompleted
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
+			if err != nil {
+				return err
+			}
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
+	}); err != nil {
+		return nil, fmt.Errorf("complete failed: %w", err)
+	}
+	return result, nil
+}
+
+func (u *DealUsecase) Cancel(ctx context.Context, dealID, userID int64) (*entity.Deal, error) {
+	var result *entity.Deal
+	if dealID <= 0 || userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
+				return err
+			}
+
+			if userID != deal.BuyerID && userID != deal.SellerID {
+				return entity.ErrAccessDenied
+			}
+
+			switch deal.Status {
+
+			case entity.DealStatusCreated:
+				if userID != deal.BuyerID {
+					return entity.ErrAccessDenied
+				}
+
+			case entity.DealStatusFunded:
+				if userID != deal.SellerID {
+					return entity.ErrAccessDenied
+				}
+
+				if err := u.refundFrozenToBuyer(txCtx, deal.BuyerID, deal.Amount); err != nil {
+					return err
+				}
+
+			default:
+				return entity.ErrInvalidDealStatus
+			}
+
+			deal.Status = entity.DealStatusCanceled
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
+			if err != nil {
+				return err
+			}
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
+	}); err != nil {
+		return nil, fmt.Errorf("cancel failed: %w", err)
+	}
+	return result, nil
+}
+
+func (u *DealUsecase) Dispute(ctx context.Context, dealID, userID int64) (*entity.Deal, error) {
+	var result *entity.Deal
+	if dealID <= 0 || userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
+				return err
+			}
+			if userID != deal.BuyerID && userID != deal.SellerID {
+				return entity.ErrAccessDenied
+			}
+			if deal.Status != entity.DealStatusFunded {
+				return entity.ErrInvalidDealStatus
+			}
+
+			deal.Status = entity.DealStatusDisputed
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
+			if err != nil {
+				return err
+			}
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
+	}); err != nil {
+		return nil, fmt.Errorf("dispute failed: %w", err)
+	}
+	return result, nil
+}
+
+func (u *DealUsecase) ResolveDispute(ctx context.Context, dealID int64, releaseToSeller bool) (*entity.Deal, error) {
+	var result *entity.Deal
+	if dealID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
+				return err
+			}
+			if deal.Status != entity.DealStatusDisputed {
+				return entity.ErrInvalidDealStatus
+			}
+
+			if releaseToSeller {
+				if err := u.transferFrozenToSeller(txCtx, deal.BuyerID, deal.SellerID, deal.Amount); err != nil {
+					return err
+				}
+				deal.Status = entity.DealStatusCompleted
+			} else {
+				if err := u.refundFrozenToBuyer(txCtx, deal.BuyerID, deal.Amount); err != nil {
+					return err
+				}
+				deal.Status = entity.DealStatusCanceled
+			}
+
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
+			if err != nil {
+				return err
+			}
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
+	}); err != nil {
+		return nil, fmt.Errorf("resolve dispute failed: %w", err)
+	}
+	return result, nil
+}
+
+func (u *DealUsecase) GetByID(ctx context.Context, dealID, userID int64) (*entity.Deal, error) {
+	if dealID <= 0 || userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+
+	deal, err := u.deals.GetByID(ctx, dealID)
+	if err != nil {
+		return nil, fmt.Errorf("get deal by id: %w", err)
+	}
+
+	if userID != deal.BuyerID && userID != deal.SellerID {
+		return nil, entity.ErrAccessDenied
+	}
+	return deal, nil
+}
+
+func (u *DealUsecase) ListByUserID(ctx context.Context, userID int64) ([]*entity.Deal, error) {
+	if userID <= 0 {
+		return nil, entity.ErrInvalidInput
+	}
+
+	deals, err := u.deals.ListByUserID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list deals by user id: %w", err)
+	}
+
+	return deals, nil
+}
+
+==> ./Makefile <==
+.PHONY: compose-up compose-down compose-logs migrate-up migrate-down in-database redis-cli redis-logs
+-include .env
+export 
+
+compose-up:
+	@docker compose up -d
+
+
+compose-down:
+	@docker compose down
+
+
+compose-logs:
+	@docker compose logs -f postgres_db
+
+
+migrate-up:
+	migrate -path $(MIGRATIONS_PATH) -database "$(DB_URL)" up
+
+
+migrate-down:
+	migrate -path $(MIGRATIONS_PATH) -database "$(DB_URL)" down 1
+
+
+in-database:
+	docker compose exec postgres_db psql -U $(POSTGRES_USER) -d $(POSTGRES_DB)
+
+
+redis-cli:
+	@REDISCLI_AUTH="$$REDIS_PASSWORD" docker exec -it -e REDISCLI_AUTH $(REDIS_CONTAINER_NAME) redis-cli 
+
+
+redis-logs:
+	@docker compose logs -f redis 
+
+==> ./migrations/000001_init_schema.down.sql <==
+DROP TABLE IF EXISTS  escrow.wallets;
+DROP TABLE IF EXISTS  escrow.users;
+DROP SCHEMA IF EXISTS escrow CASCADE;
+==> ./migrations/000001_init_schema.up.sql <==
+CREATE SCHEMA IF NOT EXISTS escrow;
+
+
+CREATE TABLE escrow.users 
+(
+    id            BIGSERIAL                    PRIMARY KEY,
+    username      VARCHAR(50)  NOT NULL UNIQUE CHECK(char_length(username) BETWEEN 3 AND 50),
+    email         VARCHAR(150) NOT NULL UNIQUE CHECK(char_length(email)    BETWEEN 5 AND 150),
+    password_hash VARCHAR(255) NOT NULL,
+    created_at    TIMESTAMPTZ  NOT NULL        DEFAULT now(),
+    updated_at    TIMESTAMPTZ  NOT NULL        DEFAULT now()
+);
+
+
+
+CREATE TABLE escrow.wallets 
+(
+    id              BIGSERIAL                PRIMARY KEY,
+    user_id         BIGINT         NOT NULL UNIQUE,
+    balance         NUMERIC(18, 2) NOT NULL  DEFAULT 0.00  CHECK(balance >= 0),
+    frozen_balance  NUMERIC(18, 2) NOT NULL  DEFAULT 0.00  CHECK(frozen_balance >= 0),
+    currency        VARCHAR(3)     NOT NULL  DEFAULT 'USD' CHECK(char_length(currency) = 3),
+    created_at      TIMESTAMPTZ    NOT NULL  DEFAULT now(),
+    updated_at      TIMESTAMPTZ    NOT NULL  DEFAULT now(),
+
+    CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES escrow.users(id) ON DELETE CASCADE
+
+);
+==> ./migrations/000002_create_deals.down.sql <==
+DROP TABLE IF EXISTS escrow.deals;
+==> ./migrations/000002_create_deals.up.sql <==
+CREATE TABLE escrow.deals 
+(
+    id          BIGSERIAL                PRIMARY KEY,
+    buyer_id    BIGINT          NOT NULL,
+    seller_id   BIGINT          NOT NULL,
+    amount      NUMERIC(18, 2)  NOT NULL CHECK(amount > 0),
+    currency    VARCHAR(3)      NOT NULL DEFAULT 'USD'      CHECK (char_length(currency) = 3), 
+    status      VARCHAR(20)     NOT NULL DEFAULT 'created'  CHECK (status IN ('created', 'funded', 'canceled', 'completed', 'disputed')),
+    description TEXT NOT NULL            DEFAULT '',
+    created_at  TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ     NOT NULL DEFAULT now(),
+
+    CONSTRAINT fk_buyer FOREIGN KEY (buyer_id) REFERENCES escrow.users(id) ON DELETE RESTRICT,
+    CONSTRAINT fk_seller FOREIGN KEY (seller_id) REFERENCES escrow.users(id) ON DELETE RESTRICT,
+    CONSTRAINT chk_oneself_deals CHECK (buyer_id <> seller_id)
+);
+
+CREATE INDEX idx_deals_buyer ON escrow.deals (buyer_id);
+CREATE INDEX idx_deals_seller ON escrow.deals (seller_id);
+CREATE INDEX idx_deals_status ON escrow.deals (status);
+==> ./pkg/authenticator/auth.go <==
+package authenticator
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+var ErrInvalidMethod = errors.New("invalid signing method")
+var ErrInvalidToken = errors.New("invalid token")
+var ErrExpiredToken = errors.New("token is expired")
+
+type TokenType string
+
+const (
+	TokenTypeAccess  TokenType = "access"
+	TokenTypeRefresh TokenType = "refresh"
+)
+
+type Claims struct {
+	UserID int64     `json:"user_id"`
+	Type   TokenType `json:"token_type"`
+	jwt.RegisteredClaims
+}
+
+type TokenManager struct {
+	secretKey       []byte
+	accessTokenTTL  time.Duration
+	refreshTokenTTL time.Duration
+}
+
+func NewTokenManager(secretKey string, access, refresh time.Duration) (*TokenManager, error) {
+	if secretKey == "" || access <= 0 || refresh <= 0 {
+		return nil, errors.New("error in secretKey, access or refresh token")
+	}
+	return &TokenManager{
+		secretKey:       []byte(secretKey),
+		accessTokenTTL:  access,
+		refreshTokenTTL: refresh,
+	}, nil
+}
+
+func (m *TokenManager) generateToken(userID int64, typeToken TokenType, ttl time.Duration) (string, string, error) {
+	now := time.Now()
+	claims := Claims{
+		UserID: userID,
+		Type:   typeToken,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+			IssuedAt:  jwt.NewNumericDate(now),
+		},
+	}
+
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", fmt.Errorf("not create crypto token: %w", err)
+	}
+	jti := hex.EncodeToString(b)
+	claims.RegisteredClaims.ID = jti
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	signed, err := token.SignedString(m.secretKey)
+	if err != nil {
+		return "", "", fmt.Errorf("not sign token: %w", err)
+	}
+	return signed, jti, nil
+}
+
+func (m *TokenManager) GenerateAccessToken(userID int64) (string, error) {
+	token, _, err := m.generateToken(userID, TokenTypeAccess, m.accessTokenTTL)
+	if err != nil {
+		return "", fmt.Errorf("generate access token: %w", err)
+	}
+	return token, nil
+}
+
+func (m *TokenManager) GenerateRefreshToken(userID int64) (token string, jti string, err error) {
+	return m.generateToken(userID, TokenTypeRefresh, m.refreshTokenTTL)
+}
+
+func (m *TokenManager) RefreshTTL() time.Duration {
+	return m.refreshTokenTTL
+}
+
+func (m *TokenManager) ParseToken(strToken string) (*Claims, error) {
+	claims := &Claims{}
+
+	parsToken, err := jwt.ParseWithClaims(
+		strToken,
+		claims,
+		func(t *jwt.Token) (any, error) {
+			if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+				return nil, ErrInvalidMethod
+			}
+			return m.secretKey, nil
+		},
+	)
+	if err != nil {
+		if errors.Is(err, jwt.ErrTokenExpired) {
+			return nil, fmt.Errorf("parse token: %w", ErrExpiredToken)
+		}
+		if errors.Is(err, ErrInvalidMethod) {
+			return nil, fmt.Errorf("parse token: %w", ErrInvalidMethod)
+		}
+		return nil, fmt.Errorf("parse token: %w", ErrInvalidToken)
+	}
+
+	if !parsToken.Valid {
+		return nil, ErrInvalidToken
+	}
+	return claims, nil
+}
+
+==> ./pkg/hasher/hash.go <==
+package hasher
+
+import (
+	"errors"
+	"fmt"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+var ErrPassIncorrect = errors.New("password incorrect")
+
+type Hasher struct {
+	cost int
+}
+
+func NewHasher(cost int) *Hasher {
+	if cost < bcrypt.MinCost || cost > bcrypt.MaxCost {
+		return &Hasher{
+			cost: bcrypt.DefaultCost,
+		}
+	}
+	return &Hasher{
+		cost: cost,
+	}
+}
+
+func (h *Hasher) GeneratePasswordHash(password string) (string, error) {
+	passToByte := []byte(password)
+
+	hashPassInBytes, err := bcrypt.GenerateFromPassword(passToByte, h.cost)
+	if err != nil {
+		return "", fmt.Errorf("error generate password: %w", err)
+	}
+	passToString := string(hashPassInBytes)
+	return passToString, nil
+}
+
+func (h *Hasher) PasswordCheck(hashPass string, pass string) error {
+	if err := bcrypt.CompareHashAndPassword([]byte(hashPass), []byte(pass)); err != nil {
+		if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
+			return ErrPassIncorrect
+		}
+		return fmt.Errorf("error in password check: %w", err)
+	}
+	return nil
+}
+
+==> ./pkg/postgres/postgres.go <==
+package postgres
+
+import (
+	"context"
+	"fmt"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func NewPostgres(ctx context.Context, url string, maxPoolSize int32) (*pgxpool.Pool, error) {
+	configPGX, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("parse pgx config: %w", err)
+	}
+
+	configPGX.MaxConns = maxPoolSize
+
+	pool, err := pgxpool.NewWithConfig(ctx, configPGX) 
+	if err != nil {
+		return nil, fmt.Errorf("not create pool: %w", err)
+	}
+
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("not connection for DB: %w", err)
+	}
+
+	return pool, nil
+}
+==> ./pkg/redis/redis.go <==
+package redis
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+
+func NewRedis(ctx context.Context, host, port, password string, db, maxPoolSize int, dialTimeout, readTimeout, writeTimeout time.Duration) (*redis.Client, error) {
+	if host == "" {
+		return nil, fmt.Errorf("empty redis host")
+	}
+	if port == "" {
+		return nil, fmt.Errorf("empty redis port")
+	}
+	if password == "" {
+		return nil, fmt.Errorf("empty redis password")
+	}
+	if db < 0 {
+		return nil, fmt.Errorf("invalid redis db: %d", db)
+	}
+	if maxPoolSize <= 0 {
+		return nil, fmt.Errorf("invalid redis max pool size: %d", maxPoolSize)
+	}
+	if dialTimeout <= 0 {
+		return nil, fmt.Errorf("invalid redis dial timeout: %s", dialTimeout)
+	}
+	if readTimeout <= 0 {
+		return nil, fmt.Errorf("invalid redis read timeout: %s", readTimeout)
+	}
+	if writeTimeout <= 0 {
+		return nil, fmt.Errorf("invalid redis write timeout: %s", writeTimeout)
+	}
+
+	client := redis.NewClient(&redis.Options{
+		Addr:         net.JoinHostPort(host, port),
+		Password:     password,
+		DB:           db,
+		PoolSize:     maxPoolSize,
+		DialTimeout:  dialTimeout,
+		ReadTimeout:  readTimeout,
+		WriteTimeout: writeTimeout,
+	})
+
+	if err := client.Ping(ctx).Err(); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("failed to connect to redis: %w", err)
+	}
+	return client, nil
+}
+
+==> ./README.md <==
+Hi
