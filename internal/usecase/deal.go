@@ -4,7 +4,7 @@ import (
 	"context"
 	"escrow-service/internal/entity"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -36,6 +36,7 @@ type DealUsecase struct {
 	tx      TxManager
 	locker  Locker
 	lockTTL time.Duration
+	logger  *slog.Logger
 }
 
 func NewDealUsecase(
@@ -43,13 +44,20 @@ func NewDealUsecase(
 	wallet DealWalletRepository,
 	tx TxManager,
 	locker Locker,
-	lockTTL time.Duration) *DealUsecase {
+	lockTTL time.Duration,
+	logger *slog.Logger,
+) *DealUsecase {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &DealUsecase{
 		deals:   deal,
 		wallets: wallet,
 		tx:      tx,
 		locker:  locker,
 		lockTTL: lockTTL,
+		logger:  logger,
 	}
 }
 
@@ -91,8 +99,13 @@ func (u *DealUsecase) transferFrozenToSeller(txCtx context.Context, buyerID, sel
 		return entity.ErrInsufficientFunds
 	}
 
+	newSellerBalance := sellerWallet.Balance.Add(amount)
+	if newSellerBalance.GreaterThan(maxAmount) {
+		return fmt.Errorf("seller wallet balance overflow: %w", entity.ErrInvalidInput)
+	}
+
 	buyerWallet.FrozenBalance = buyerWallet.FrozenBalance.Sub(amount)
-	sellerWallet.Balance = sellerWallet.Balance.Add(amount)
+	sellerWallet.Balance = newSellerBalance
 
 	if err := u.wallets.Update(txCtx, buyerWallet); err != nil {
 		return err
@@ -113,8 +126,13 @@ func (u *DealUsecase) refundFrozenToBuyer(txCtx context.Context, buyerID int64, 
 		return entity.ErrInsufficientFunds
 	}
 
+	newBalance := wallet.Balance.Add(amount)
+	if newBalance.GreaterThan(maxAmount) {
+		return fmt.Errorf("buyer wallet balance overflow: %w", entity.ErrInvalidInput)
+	}
+
 	wallet.FrozenBalance = wallet.FrozenBalance.Sub(amount)
-	wallet.Balance = wallet.Balance.Add(amount)
+	wallet.Balance = newBalance
 
 	if err := u.wallets.Update(txCtx, wallet); err != nil {
 		return err
@@ -135,7 +153,13 @@ func (u *DealUsecase) withDealLock(ctx context.Context, dealID int64, fn func() 
 		defer cancel()
 
 		if err := u.locker.Release(releaseCtx, key, token); err != nil {
-			log.Printf("failed to release lock %s: %v", key, err)
+			u.logger.WarnContext(
+				releaseCtx,
+				"failed to release deal lock",
+				slog.Int64("deal_id", dealID),
+				slog.String("lock_key", key),
+				slog.Any("err", err),
+			)
 		}
 	}()
 
@@ -143,19 +167,14 @@ func (u *DealUsecase) withDealLock(ctx context.Context, dealID int64, fn func() 
 }
 
 func (u *DealUsecase) Create(ctx context.Context, input CreateDealInput) (*entity.Deal, error) {
-	var maxDealAmount = decimal.RequireFromString("9999999999999999.99")
-
 	if input.BuyerID <= 0 || input.SellerID <= 0 {
 		return nil, entity.ErrInvalidInput
 	}
 	if input.BuyerID == input.SellerID {
 		return nil, entity.ErrSelfDeal
 	}
-	if input.Amount.GreaterThan(maxDealAmount) {
-		return nil, fmt.Errorf("amount is too large: %w", entity.ErrInvalidInput)
-	}
-	if input.Amount.LessThanOrEqual(decimal.Zero) || !input.Amount.Equal(input.Amount.Round(2)) {
-		return nil, fmt.Errorf("amount is less than zero or contains decimal numbers: %w", entity.ErrInvalidInput)
+	if err := validateAmount(input.Amount); err != nil {
+		return nil, err
 	}
 
 	description := strings.TrimSpace(input.Description)
@@ -206,8 +225,13 @@ func (u *DealUsecase) Fund(ctx context.Context, dealID, userID int64) (*entity.D
 				return entity.ErrInsufficientFunds
 			}
 
+			newFrozenBalance := wallet.FrozenBalance.Add(deal.Amount)
+			if newFrozenBalance.GreaterThan(maxAmount) {
+				return fmt.Errorf("wallet frozen balance overflow: %w", entity.ErrInvalidInput)
+			}
+
 			wallet.Balance = wallet.Balance.Sub(deal.Amount)
-			wallet.FrozenBalance = wallet.FrozenBalance.Add(deal.Amount)
+			wallet.FrozenBalance = newFrozenBalance
 
 			if err := u.wallets.Update(txCtx, wallet); err != nil {
 				return err
