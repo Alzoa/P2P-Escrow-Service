@@ -1,6 +1,8 @@
 package authenticator
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -42,7 +44,7 @@ func NewTokenManager(secretKey string, access, refresh time.Duration) (*TokenMan
 	}, nil
 }
 
-func (m *TokenManager) generateToken(userID int64, typeToken TokenType, ttl time.Duration) (string, error) {
+func (m *TokenManager) generateToken(userID int64, typeToken TokenType, ttl time.Duration) (string, string, error) {
 	now := time.Now()
 	claims := Claims{
 		UserID: userID,
@@ -53,16 +55,35 @@ func (m *TokenManager) generateToken(userID int64, typeToken TokenType, ttl time
 		},
 	}
 
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", "", fmt.Errorf("not create crypto token: %w", err)
+	}
+	jti := hex.EncodeToString(b)
+	claims.RegisteredClaims.ID = jti
+
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
-	return token.SignedString(m.secretKey)
+	signed, err := token.SignedString(m.secretKey)
+	if err != nil {
+		return "", "", fmt.Errorf("not sign token: %w", err)
+	}
+	return signed, jti, nil
 }
 
 func (m *TokenManager) GenerateAccessToken(userID int64) (string, error) {
-	return m.generateToken(userID, TokenTypeAccess, m.accessTokenTTL)
+	token, _, err := m.generateToken(userID, TokenTypeAccess, m.accessTokenTTL)
+	if err != nil {
+		return "", fmt.Errorf("generate access token: %w", err)
+	}
+	return token, nil
 }
 
-func (m *TokenManager) GenerateRefreshToken(userID int64) (string, error) {
+func (m *TokenManager) GenerateRefreshToken(userID int64) (token string, jti string, err error) {
 	return m.generateToken(userID, TokenTypeRefresh, m.refreshTokenTTL)
+}
+
+func (m *TokenManager) RefreshTTL() time.Duration {
+	return m.refreshTokenTTL
 }
 
 func (m *TokenManager) ParseToken(strToken string) (*Claims, error) {

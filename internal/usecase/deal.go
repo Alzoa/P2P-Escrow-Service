@@ -4,6 +4,7 @@ import (
 	"context"
 	"escrow-service/internal/entity"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -24,20 +25,31 @@ type DealWalletRepository interface {
 	Update(ctx context.Context, wallet *entity.Wallet) error
 }
 
+type Locker interface {
+	Acquire(ctx context.Context, key string, ttl time.Duration) (string, error)
+	Release(ctx context.Context, key, token string) error
+}
+
 type DealUsecase struct {
 	deals   DealRepository
 	wallets DealWalletRepository
 	tx      TxManager
+	locker  Locker
+	lockTTL time.Duration
 }
 
 func NewDealUsecase(
 	deal DealRepository,
 	wallet DealWalletRepository,
-	tx TxManager) *DealUsecase {
+	tx TxManager,
+	locker Locker,
+	lockTTL time.Duration) *DealUsecase {
 	return &DealUsecase{
 		deals:   deal,
 		wallets: wallet,
 		tx:      tx,
+		locker:  locker,
+		lockTTL: lockTTL,
 	}
 }
 
@@ -110,6 +122,26 @@ func (u *DealUsecase) refundFrozenToBuyer(txCtx context.Context, buyerID int64, 
 	return nil
 }
 
+func (u *DealUsecase) withDealLock(ctx context.Context, dealID int64, fn func() error) error {
+	key := fmt.Sprintf("lock:deal:%d", dealID)
+
+	token, err := u.locker.Acquire(ctx, key, u.lockTTL)
+	if err != nil {
+		return fmt.Errorf("acquire deal lock: %w", err)
+	}
+
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+
+		if err := u.locker.Release(releaseCtx, key, token); err != nil {
+			log.Printf("failed to release lock %s: %v", key, err)
+		}
+	}()
+
+	return fn()
+}
+
 func (u *DealUsecase) Create(ctx context.Context, input CreateDealInput) (*entity.Deal, error) {
 	var maxDealAmount = decimal.RequireFromString("9999999999999999.99")
 
@@ -151,46 +183,48 @@ func (u *DealUsecase) Fund(ctx context.Context, dealID, userID int64) (*entity.D
 	if dealID <= 0 || userID <= 0 {
 		return nil, entity.ErrInvalidInput
 	}
-	if err := u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
-		deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
-		if err != nil {
-			return err
-		}
-		if deal.BuyerID != userID {
-			return entity.ErrAccessDenied
-		}
-		if deal.Status != entity.DealStatusCreated {
-			return entity.ErrInvalidDealStatus
-		}
 
-		wallet, err := u.wallets.GetByUserIDForUpdate(txCtx, deal.BuyerID)
-		if err != nil {
-			return err
-		}
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
+				return err
+			}
+			if deal.BuyerID != userID {
+				return entity.ErrAccessDenied
+			}
+			if deal.Status != entity.DealStatusCreated {
+				return entity.ErrInvalidDealStatus
+			}
 
-		if wallet.Balance.LessThan(deal.Amount) {
-			return entity.ErrInsufficientFunds
-		}
+			wallet, err := u.wallets.GetByUserIDForUpdate(txCtx, deal.BuyerID)
+			if err != nil {
+				return err
+			}
 
-		wallet.Balance = wallet.Balance.Sub(deal.Amount)
-		wallet.FrozenBalance = wallet.FrozenBalance.Add(deal.Amount)
+			if wallet.Balance.LessThan(deal.Amount) {
+				return entity.ErrInsufficientFunds
+			}
 
-		if err := u.wallets.Update(txCtx, wallet); err != nil {
-			return err
-		}
-		updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, entity.DealStatusFunded)
-		if err != nil {
-			return err
-		}
+			wallet.Balance = wallet.Balance.Sub(deal.Amount)
+			wallet.FrozenBalance = wallet.FrozenBalance.Add(deal.Amount)
 
-		deal.Status = entity.DealStatusFunded
-		deal.UpdatedAt = updatedAt
-		result = deal
-		return nil
+			if err := u.wallets.Update(txCtx, wallet); err != nil {
+				return err
+			}
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, entity.DealStatusFunded)
+			if err != nil {
+				return err
+			}
+
+			deal.Status = entity.DealStatusFunded
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
 	}); err != nil {
 		return nil, fmt.Errorf("fund failed: %w", err)
 	}
-
 	return result, nil
 }
 
@@ -200,34 +234,35 @@ func (u *DealUsecase) Complete(ctx context.Context, dealID, userID int64) (*enti
 		return nil, entity.ErrInvalidInput
 	}
 
-	if err := u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
-		deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
-		if err != nil {
-			return err
-		}
-		if deal.BuyerID != userID {
-			return entity.ErrAccessDenied
-		}
-		if deal.Status != entity.DealStatusFunded {
-			return entity.ErrInvalidDealStatus
-		}
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
+				return err
+			}
+			if deal.BuyerID != userID {
+				return entity.ErrAccessDenied
+			}
+			if deal.Status != entity.DealStatusFunded {
+				return entity.ErrInvalidDealStatus
+			}
 
-		if err := u.transferFrozenToSeller(txCtx, deal.BuyerID, deal.SellerID, deal.Amount); err != nil {
-			return err
-		}
+			if err := u.transferFrozenToSeller(txCtx, deal.BuyerID, deal.SellerID, deal.Amount); err != nil {
+				return err
+			}
 
-		deal.Status = entity.DealStatusCompleted
-		updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
-		if err != nil {
-			return err
-		}
-		deal.UpdatedAt = updatedAt
-		result = deal
-		return nil
+			deal.Status = entity.DealStatusCompleted
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
+			if err != nil {
+				return err
+			}
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
 	}); err != nil {
 		return nil, fmt.Errorf("complete failed: %w", err)
 	}
-
 	return result, nil
 }
 
@@ -237,49 +272,49 @@ func (u *DealUsecase) Cancel(ctx context.Context, dealID, userID int64) (*entity
 		return nil, entity.ErrInvalidInput
 	}
 
-	if err := u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
-		deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
-		if err != nil {
-			return err
-		}
-
-		if userID != deal.BuyerID && userID != deal.SellerID {
-			return entity.ErrAccessDenied
-		}
-
-		switch deal.Status {
-
-		case entity.DealStatusCreated:
-			if userID != deal.BuyerID {
-				return entity.ErrAccessDenied
-			}
-			
-
-		case entity.DealStatusFunded:
-			if userID != deal.SellerID {
-				return entity.ErrAccessDenied
-			}
-
-			if err := u.refundFrozenToBuyer(txCtx, deal.BuyerID, deal.Amount); err != nil {
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
 				return err
 			}
 
-		default:
-			return entity.ErrInvalidDealStatus
-		}
+			if userID != deal.BuyerID && userID != deal.SellerID {
+				return entity.ErrAccessDenied
+			}
 
-		deal.Status = entity.DealStatusCanceled
-		updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
-		if err != nil {
-			return err
-		}
-		deal.UpdatedAt = updatedAt
-		result = deal
-		return nil
+			switch deal.Status {
+
+			case entity.DealStatusCreated:
+				if userID != deal.BuyerID {
+					return entity.ErrAccessDenied
+				}
+
+			case entity.DealStatusFunded:
+				if userID != deal.SellerID {
+					return entity.ErrAccessDenied
+				}
+
+				if err := u.refundFrozenToBuyer(txCtx, deal.BuyerID, deal.Amount); err != nil {
+					return err
+				}
+
+			default:
+				return entity.ErrInvalidDealStatus
+			}
+
+			deal.Status = entity.DealStatusCanceled
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
+			if err != nil {
+				return err
+			}
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
 	}); err != nil {
 		return nil, fmt.Errorf("cancel failed: %w", err)
 	}
-
 	return result, nil
 }
 
@@ -289,26 +324,28 @@ func (u *DealUsecase) Dispute(ctx context.Context, dealID, userID int64) (*entit
 		return nil, entity.ErrInvalidInput
 	}
 
-	if err := u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
-		deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
-		if err != nil {
-			return err
-		}
-		if userID != deal.BuyerID && userID != deal.SellerID {
-			return entity.ErrAccessDenied
-		}
-		if deal.Status != entity.DealStatusFunded {
-			return entity.ErrInvalidDealStatus
-		}
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
+				return err
+			}
+			if userID != deal.BuyerID && userID != deal.SellerID {
+				return entity.ErrAccessDenied
+			}
+			if deal.Status != entity.DealStatusFunded {
+				return entity.ErrInvalidDealStatus
+			}
 
-		deal.Status = entity.DealStatusDisputed
-		updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
-		if err != nil {
-			return err
-		}
-		deal.UpdatedAt = updatedAt
-		result = deal
-		return nil
+			deal.Status = entity.DealStatusDisputed
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
+			if err != nil {
+				return err
+			}
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
 	}); err != nil {
 		return nil, fmt.Errorf("dispute failed: %w", err)
 	}
@@ -321,34 +358,36 @@ func (u *DealUsecase) ResolveDispute(ctx context.Context, dealID int64, releaseT
 		return nil, entity.ErrInvalidInput
 	}
 
-	if err := u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
-		deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
-		if err != nil {
-			return err
-		}
-		if deal.Status != entity.DealStatusDisputed {
-			return entity.ErrInvalidDealStatus
-		}
-
-		if releaseToSeller {
-			if err := u.transferFrozenToSeller(txCtx, deal.BuyerID, deal.SellerID, deal.Amount); err != nil {
+	if err := u.withDealLock(ctx, dealID, func() error {
+		return u.tx.WithinTransaction(ctx, func(txCtx context.Context) error {
+			deal, err := u.deals.GetByIDForUpdate(txCtx, dealID)
+			if err != nil {
 				return err
 			}
-			deal.Status = entity.DealStatusCompleted
-		} else {
-			if err := u.refundFrozenToBuyer(txCtx, deal.BuyerID, deal.Amount); err != nil {
+			if deal.Status != entity.DealStatusDisputed {
+				return entity.ErrInvalidDealStatus
+			}
+
+			if releaseToSeller {
+				if err := u.transferFrozenToSeller(txCtx, deal.BuyerID, deal.SellerID, deal.Amount); err != nil {
+					return err
+				}
+				deal.Status = entity.DealStatusCompleted
+			} else {
+				if err := u.refundFrozenToBuyer(txCtx, deal.BuyerID, deal.Amount); err != nil {
+					return err
+				}
+				deal.Status = entity.DealStatusCanceled
+			}
+
+			updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
+			if err != nil {
 				return err
 			}
-			deal.Status = entity.DealStatusCanceled
-		}
-
-		updatedAt, err := u.deals.UpdateStatus(txCtx, dealID, deal.Status)
-		if err != nil {
-			return err
-		}
-		deal.UpdatedAt = updatedAt
-		result = deal
-		return nil
+			deal.UpdatedAt = updatedAt
+			result = deal
+			return nil
+		})
 	}); err != nil {
 		return nil, fmt.Errorf("resolve dispute failed: %w", err)
 	}
