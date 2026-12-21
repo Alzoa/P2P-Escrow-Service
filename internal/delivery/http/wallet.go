@@ -60,72 +60,72 @@ func toWalletResponse(wallet *entity.Wallet) (walletResponse, error) {
 	}, nil
 }
 
-func writeWalletResponse(w http.ResponseWriter, status int, wallet *entity.Wallet) {
+func writeWalletResponse(ctx context.Context, w http.ResponseWriter, status int, wallet *entity.Wallet) {
 	resp, err := toWalletResponse(wallet)
 	if err != nil {
-		handleError(w, err)
+		handleError(ctx, w, err)
 		return
 	}
 
-	writeJSON(w, status, resp)
+	writeJSON(ctx, w, status, resp)
 }
 
 func (h *WalletHandler) GetMyWallet(w http.ResponseWriter, r *http.Request) {
 	userID, ok := userIDFromContext(r.Context())
 	if !ok {
-		handleError(w, errors.New("authenticated user not found in context"))
+		handleError(r.Context(), w, errors.New("authenticated user not found in context"))
 		return
 	}
 
 	wallet, err := h.wallets.GetByUserID(r.Context(), userID)
 	if err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
-	writeWalletResponse(w, http.StatusOK, wallet)
+	writeWalletResponse(r.Context(), w, http.StatusOK, wallet)
 }
 
 func (h *WalletHandler) Deposit(w http.ResponseWriter, r *http.Request) {
 	userID, ok := userIDFromContext(r.Context())
 	if !ok {
-		handleError(w, errors.New("authenticated user not found in context"))
+		handleError(r.Context(), w, errors.New("authenticated user not found in context"))
 		return
 	}
 
 	var req walletAmountRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
 	wallet, err := h.wallets.Deposit(r.Context(), userID, req.Amount)
 	if err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
-	writeWalletResponse(w, http.StatusOK, wallet)
+	writeWalletResponse(r.Context(), w, http.StatusOK, wallet)
 }
 
 func (h *WalletHandler) Withdraw(w http.ResponseWriter, r *http.Request) {
 	userID, ok := userIDFromContext(r.Context())
 	if !ok {
-		handleError(w, errors.New("authenticated user not found in context"))
+		handleError(r.Context(), w, errors.New("authenticated user not found in context"))
 		return
 	}
 
 	var req walletAmountRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
 	wallet, err := h.wallets.Withdraw(r.Context(), userID, req.Amount)
 	if err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
-	writeWalletResponse(w, http.StatusOK, wallet)
+	writeWalletResponse(r.Context(), w, http.StatusOK, wallet)
 }

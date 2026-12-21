@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ type ServerConfig struct {
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
 	MaxHeaderBytes    int
+	Logger            *slog.Logger
 }
 
 type Server struct {
@@ -33,6 +35,11 @@ type Server struct {
 func NewServer(cfg ServerConfig, handler http.Handler) *Server {
 	if isNilInterface(handler) {
 		panic("httpdelivery: NewServer requires non-nil handler")
+	}
+
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
 	}
 
 	readTimeout := cfg.ReadTimeout
@@ -72,6 +79,7 @@ func NewServer(cfg ServerConfig, handler http.Handler) *Server {
 			WriteTimeout:      writeTimeout,
 			IdleTimeout:       idleTimeout,
 			MaxHeaderBytes:    maxHeaderBytes,
+			ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 		},
 	}
 }

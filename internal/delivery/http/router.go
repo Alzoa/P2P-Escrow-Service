@@ -1,18 +1,22 @@
 package httpdelivery
 
 import (
+	"log/slog"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 )
 
 type RouterDeps struct {
+	Logger           *slog.Logger
 	Health           *HealthHandler
 	Auth             *AuthHandler
 	Wallet           *WalletHandler
+	Deal             *DealHandler
 	TokenParser      TokenParser
 	IdempotencyStore IdempotencyStore
 	IdempotencyCfg   IdempotencyConfig
+	AdminAPIKey      string
 }
 
 func NewRouter(deps RouterDeps) http.Handler {
@@ -25,6 +29,9 @@ func NewRouter(deps RouterDeps) http.Handler {
 	if deps.Wallet == nil {
 		panic("httpdelivery: NewRouter requires non-nil Wallet handler")
 	}
+	if deps.Deal == nil {
+		panic("httpdelivery: NewRouter requires non-nil Deal handler")
+	}
 	if isNilInterface(deps.TokenParser) {
 		panic("httpdelivery: NewRouter requires non-nil TokenParser")
 	}
@@ -32,19 +39,27 @@ func NewRouter(deps RouterDeps) http.Handler {
 		panic("httpdelivery: NewRouter requires non-nil IdempotencyStore")
 	}
 
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	authMW := AuthMiddleware(deps.TokenParser)
 	idempotencyMW := IdempotencyMiddleware(deps.IdempotencyStore, deps.IdempotencyCfg)
+	adminMW := AdminMiddleware(deps.AdminAPIKey)
 
 	r := chi.NewRouter()
 
+	r.Use(RequestIDMiddleware(logger))
+	r.Use(LoggingMiddleware)
 	r.Use(RecoverMiddleware)
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "route not found")
+		writeError(r.Context(), w, http.StatusNotFound, "NOT_FOUND", "route not found")
 	})
 
 	r.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
-		writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
+		writeError(r.Context(), w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "method not allowed")
 	})
 
 	r.Get("/health", deps.Health.Check)
@@ -65,6 +80,22 @@ func NewRouter(deps RouterDeps) http.Handler {
 				r.With(idempotencyMW).Post("/deposit", deps.Wallet.Deposit)
 				r.With(idempotencyMW).Post("/withdraw", deps.Wallet.Withdraw)
 			})
+
+			r.Route("/deals", func(r chi.Router) {
+				r.With(idempotencyMW).Post("/", deps.Deal.Create)
+				r.Get("/", deps.Deal.List)
+				r.Get("/{id}", deps.Deal.GetByID)
+				r.With(idempotencyMW).Post("/{id}/fund", deps.Deal.Fund)
+				r.With(idempotencyMW).Post("/{id}/complete", deps.Deal.Complete)
+				r.With(idempotencyMW).Post("/{id}/cancel", deps.Deal.Cancel)
+				r.With(idempotencyMW).Post("/{id}/dispute", deps.Deal.Dispute)
+			})
+		})
+
+		r.Route("/admin", func(r chi.Router) {
+			r.Use(adminMW)
+
+			r.Post("/deals/{id}/resolve", deps.Deal.ResolveDispute)
 		})
 	})
 

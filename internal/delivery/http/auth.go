@@ -76,22 +76,22 @@ func toAuthResponse(out *usecase.AuthOutput) (authResponse, error) {
 	}, nil
 }
 
-func writeAuthResponse(w http.ResponseWriter, status int, out *usecase.AuthOutput) {
+func writeAuthResponse(ctx context.Context, w http.ResponseWriter, status int, out *usecase.AuthOutput) {
 	resp, err := toAuthResponse(out)
 	if err != nil {
-		handleError(w, err)
+		handleError(ctx, w, err)
 		return
 	}
 
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
-	writeJSON(w, status, resp)
+	writeJSON(ctx, w, status, resp)
 }
 
 func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
@@ -101,17 +101,17 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		Password: req.Password,
 	})
 	if err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
-	writeAuthResponse(w, http.StatusCreated, out)
+	writeAuthResponse(r.Context(), w, http.StatusCreated, out)
 }
 
 func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
@@ -120,40 +120,40 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		Password: req.Password,
 	})
 	if err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
-	writeAuthResponse(w, http.StatusOK, out)
+	writeAuthResponse(r.Context(), w, http.StatusOK, out)
 }
 
 func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 	var req refreshTokenRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
 	out, err := h.auth.Refresh(r.Context(), req.RefreshToken)
 	if err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
-	writeAuthResponse(w, http.StatusOK, out)
+	writeAuthResponse(r.Context(), w, http.StatusOK, out)
 }
 
 func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 	var req refreshTokenRequest
 	if err := decodeJSON(w, r, &req); err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
 	if err := h.auth.Logout(r.Context(), req.RefreshToken); err != nil {
-		handleError(w, err)
+		handleError(r.Context(), w, err)
 		return
 	}
 
-	writeJSON(w, http.StatusNoContent, nil)
+	writeJSON(r.Context(), w, http.StatusNoContent, nil)
 }

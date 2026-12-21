@@ -1,11 +1,13 @@
 package config
 
 import (
-	"log"
+	"errors"
+	"fmt"
 	"os"
 	"time"
 
 	"github.com/ilyakaznacheev/cleanenv"
+	"github.com/joho/godotenv"
 )
 
 type Config struct {
@@ -14,6 +16,7 @@ type Config struct {
 	Postgres PostgresConfig
 	JWT      JWTConfig
 	Redis    RedisConfig
+	Admin    AdminConfig
 }
 
 type AppConfig struct {
@@ -21,9 +24,10 @@ type AppConfig struct {
 }
 
 type HTTPConfig struct {
-	Port        string        `env:"HTTP_PORT" env-default:":8080"`
-	Timeout     time.Duration `env:"HTTP_TIMEOUT" env-default:"10s"`
-	IdleTimeout time.Duration `env:"HTTP_IDLE_TIMEOUT" env-default:"60s"`
+	Port            string        `env:"HTTP_PORT" env-default:":8080"`
+	Timeout         time.Duration `env:"HTTP_TIMEOUT" env-default:"10s"`
+	IdleTimeout     time.Duration `env:"HTTP_IDLE_TIMEOUT" env-default:"60s"`
+	ShutdownTimeout time.Duration `env:"HTTP_SHUTDOWN_TIMEOUT" env-default:"15s"`
 }
 
 type PostgresConfig struct {
@@ -48,16 +52,23 @@ type RedisConfig struct {
 	WriteTimeout time.Duration `env:"REDIS_WRITE_TIMEOUT" env-default:"3s"`
 }
 
-func MustLoad() *Config {
+type AdminConfig struct {
+	APIKey string `env:"ADMIN_API_KEY" env-required:"true"`
+}
+
+func Load() (*Config, error) {
 	var cfg Config
 	if _, err := os.Stat(".env"); err == nil {
-		if err := cleanenv.ReadConfig(".env", &cfg); err != nil {
-			log.Fatalf("cannot read .env file: %s", err)
+		if err := godotenv.Load(".env"); err != nil {
+			return nil, fmt.Errorf("read .env file: %w", err)
 		}
-	} else {
-		if err := cleanenv.ReadEnv(&cfg); err != nil {
-			log.Fatalf("cannot read environment variables: %s", err)
-		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat .env file: %w", err)
 	}
-	return &cfg
+
+	if err := cleanenv.ReadEnv(&cfg); err != nil {
+		return nil, fmt.Errorf("read environment variables: %w", err)
+	}
+
+	return &cfg, nil
 }

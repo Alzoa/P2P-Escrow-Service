@@ -3,14 +3,16 @@ package httpdelivery
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"escrow-service/internal/entity"
 	"escrow-service/pkg/authenticator"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"reflect"
 	"runtime/debug"
@@ -22,9 +24,12 @@ const (
 	defaultIdempotencyProcessingTTL = 30 * time.Second
 	defaultIdempotencyCompletedTTL  = 24 * time.Hour
 	defaultIdempotencyOpTimeout     = 3 * time.Second
-	maxIdempotencyKeyLength         = 128
+	maxHeaderTokenLength            = 128
+	requestIDHeader                 = "X-Request-ID"
 	idempotencyKeyHeader            = "Idempotency-Key"
 	idempotencyReplayHeader         = "X-Idempotency-Replay"
+	adminAPIKeyHeader               = "X-Admin-Key"
+	statusClientClosedRequest       = 499
 )
 
 type TokenParser interface {
@@ -42,7 +47,16 @@ type IdempotencyConfig struct {
 	CompletedTTL  time.Duration
 }
 
-type userIDContextKey struct{}
+type (
+	userIDContextKey          struct{}
+	requestIDContextKey       struct{}
+	loggerContextKey          struct{}
+	accessLogFieldsContextKey struct{}
+)
+
+type accessLogFields struct {
+	userID int64
+}
 
 func withUserID(ctx context.Context, userID int64) context.Context {
 	return context.WithValue(ctx, userIDContextKey{}, userID)
@@ -56,15 +70,60 @@ func userIDFromContext(ctx context.Context) (int64, bool) {
 	return userID, true
 }
 
+func withRequestID(ctx context.Context, requestID string) context.Context {
+	return context.WithValue(ctx, requestIDContextKey{}, requestID)
+}
+
+func requestIDFromContext(ctx context.Context) (string, bool) {
+	requestID, ok := ctx.Value(requestIDContextKey{}).(string)
+	if !ok || requestID == "" {
+		return "", false
+	}
+	return requestID, true
+}
+
+func withLogger(ctx context.Context, logger *slog.Logger) context.Context {
+	return context.WithValue(ctx, loggerContextKey{}, logger)
+}
+
+func loggerFromContext(ctx context.Context) *slog.Logger {
+	if ctx != nil {
+		if logger, ok := ctx.Value(loggerContextKey{}).(*slog.Logger); ok && logger != nil {
+			return logger
+		}
+	}
+	return slog.Default()
+}
+
+func withAccessLogFields(ctx context.Context, fields *accessLogFields) context.Context {
+	return context.WithValue(ctx, accessLogFieldsContextKey{}, fields)
+}
+
+func setAccessLogUserID(ctx context.Context, userID int64) {
+	if fields, ok := ctx.Value(accessLogFieldsContextKey{}).(*accessLogFields); ok && fields != nil {
+		fields.userID = userID
+	}
+}
+
 type statusResponseWriter struct {
 	http.ResponseWriter
-	wroteHeader bool
+	statusCode   int
+	wroteHeader  bool
+	bytesWritten int
+}
+
+func newStatusResponseWriter(w http.ResponseWriter) *statusResponseWriter {
+	return &statusResponseWriter{
+		ResponseWriter: w,
+		statusCode:     http.StatusOK,
+	}
 }
 
 func (w *statusResponseWriter) WriteHeader(statusCode int) {
 	if w.wroteHeader {
 		return
 	}
+	w.statusCode = statusCode
 	w.wroteHeader = true
 	w.ResponseWriter.WriteHeader(statusCode)
 }
@@ -73,7 +132,9 @@ func (w *statusResponseWriter) Write(b []byte) (int, error) {
 	if !w.wroteHeader {
 		w.WriteHeader(http.StatusOK)
 	}
-	return w.ResponseWriter.Write(b)
+	n, err := w.ResponseWriter.Write(b)
+	w.bytesWritten += n
+	return n, err
 }
 
 func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
@@ -148,9 +209,100 @@ func isNilInterface(v any) bool {
 	}
 }
 
+func isValidHeaderToken(value string) bool {
+	if len(value) == 0 || len(value) > maxHeaderTokenLength {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < 0x21 || value[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func generateRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func RequestIDMiddleware(baseLogger *slog.Logger) func(http.Handler) http.Handler {
+	if baseLogger == nil {
+		baseLogger = slog.Default()
+	}
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqID := r.Header.Get(requestIDHeader)
+			if !isValidHeaderToken(reqID) {
+				reqID = generateRequestID()
+			}
+
+			w.Header().Set(requestIDHeader, reqID)
+
+			reqLogger := baseLogger.With(slog.String("request_id", reqID))
+			ctx := withRequestID(r.Context(), reqID)
+			ctx = withLogger(ctx, reqLogger)
+
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+func LoggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		fields := &accessLogFields{}
+		r = r.WithContext(withAccessLogFields(r.Context(), fields))
+		sw := newStatusResponseWriter(w)
+
+		next.ServeHTTP(sw, r)
+
+		duration := time.Since(start)
+		status := sw.statusCode
+		clientCanceled := !sw.wroteHeader && r.Context().Err() != nil
+		if clientCanceled {
+			status = statusClientClosedRequest
+		}
+
+		level := slog.LevelInfo
+		switch {
+		case clientCanceled:
+			level = slog.LevelWarn
+		case status >= http.StatusInternalServerError:
+			level = slog.LevelError
+		case status >= http.StatusBadRequest:
+			level = slog.LevelWarn
+		case r.Method == http.MethodGet && r.URL.Path == "/health" && status == http.StatusOK:
+			level = slog.LevelDebug
+		}
+
+		attrs := []slog.Attr{
+			slog.String("method", r.Method),
+			slog.String("path", r.URL.Path),
+			slog.Int("status", status),
+			slog.Int("bytes", sw.bytesWritten),
+			slog.Duration("duration", duration),
+			slog.Float64("duration_ms", float64(duration.Microseconds())/1000.0),
+			slog.String("remote_addr", r.RemoteAddr),
+		}
+		if clientCanceled {
+			attrs = append(attrs, slog.Bool("client_canceled", true))
+		}
+		if fields.userID > 0 {
+			attrs = append(attrs, slog.Int64("user_id", fields.userID))
+		}
+
+		loggerFromContext(r.Context()).LogAttrs(r.Context(), level, "http request", attrs...)
+	})
+}
+
 func RecoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sw := &statusResponseWriter{ResponseWriter: w}
+		sw := newStatusResponseWriter(w)
 
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -158,10 +310,15 @@ func RecoverMiddleware(next http.Handler) http.Handler {
 					panic(rec)
 				}
 
-				log.Printf("panic recovered: %v\n%s", rec, debug.Stack())
+				loggerFromContext(r.Context()).ErrorContext(
+					r.Context(),
+					"panic recovered",
+					slog.Any("panic", rec),
+					slog.String("stack", string(debug.Stack())),
+				)
 
 				if !sw.wroteHeader {
-					writeError(sw, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
+					writeError(r.Context(), sw, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
 				}
 			}
 		}()
@@ -180,27 +337,49 @@ func AuthMiddleware(tokens TokenParser) func(http.Handler) http.Handler {
 			authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 			parts := strings.Split(authHeader, " ")
 			if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" || strings.ContainsAny(parts[1], "\t\r\n") {
-				writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid authorization header")
+				writeError(r.Context(), w, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid authorization header")
 				return
 			}
 
 			claims, err := tokens.ParseToken(parts[1])
 			if err != nil {
-				handleError(w, err)
+				handleError(r.Context(), w, err)
 				return
 			}
 
 			if claims == nil || claims.UserID <= 0 {
-				handleError(w, authenticator.ErrInvalidToken)
+				handleError(r.Context(), w, authenticator.ErrInvalidToken)
 				return
 			}
 			if claims.Type != authenticator.TokenTypeAccess {
-				handleError(w, entity.ErrInvalidTokenType)
+				handleError(r.Context(), w, entity.ErrInvalidTokenType)
 				return
 			}
 
+			setAccessLogUserID(r.Context(), claims.UserID)
 			ctx := withUserID(r.Context(), claims.UserID)
+			ctx = withLogger(ctx, loggerFromContext(ctx).With(slog.Int64("user_id", claims.UserID)))
 			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+func AdminMiddleware(apiKey string) func(http.Handler) http.Handler {
+	expected := strings.TrimSpace(apiKey)
+	if expected == "" {
+		panic("httpdelivery: AdminMiddleware requires non-empty admin API key")
+	}
+	expectedBytes := []byte(expected)
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			provided := strings.TrimSpace(r.Header.Get(adminAPIKeyHeader))
+			if provided == "" || subtle.ConstantTimeCompare([]byte(provided), expectedBytes) != 1 {
+				writeError(r.Context(), w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid admin api key")
+				return
+			}
+
+			next.ServeHTTP(w, r)
 		})
 	}
 }
@@ -223,17 +402,17 @@ func IdempotencyMiddleware(store IdempotencyStore, cfg IdempotencyConfig) func(h
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			userID, ok := userIDFromContext(r.Context())
 			if !ok {
-				handleError(w, errors.New("idempotency middleware requires authenticated user in context"))
+				handleError(r.Context(), w, errors.New("idempotency middleware requires authenticated user in context"))
 				return
 			}
 
 			idemKey := strings.TrimSpace(r.Header.Get(idempotencyKeyHeader))
 			if idemKey == "" {
-				writeError(w, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header is required")
+				writeError(r.Context(), w, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "Idempotency-Key header is required")
 				return
 			}
-			if !isValidIdempotencyKey(idemKey) {
-				writeError(w, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "invalid Idempotency-Key header")
+			if !isValidHeaderToken(idemKey) {
+				writeError(r.Context(), w, http.StatusBadRequest, "INVALID_IDEMPOTENCY_KEY", "invalid Idempotency-Key header")
 				return
 			}
 
@@ -245,10 +424,10 @@ func IdempotencyMiddleware(store IdempotencyStore, cfg IdempotencyConfig) func(h
 				_ = limitedBody.Close()
 				if err != nil {
 					if mapped, ok := classifyTransportOrLimitError(err); ok {
-						handleError(w, mapped)
+						handleError(r.Context(), w, mapped)
 						return
 					}
-					handleError(w, fmt.Errorf("read request body: %w", err))
+					handleError(r.Context(), w, fmt.Errorf("read request body: %w", err))
 					return
 				}
 				r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
@@ -259,16 +438,16 @@ func IdempotencyMiddleware(store IdempotencyStore, cfg IdempotencyConfig) func(h
 
 			existing, acquired, err := store.Acquire(r.Context(), redisKey, requestHash, processingTTL)
 			if err != nil {
-				handleError(w, err)
+				handleError(r.Context(), w, err)
 				return
 			}
 
 			if !acquired {
 				if existing == nil {
-					handleError(w, errors.New("idempotency store returned nil record without acquiring lock"))
+					handleError(r.Context(), w, errors.New("idempotency store returned nil record without acquiring lock"))
 					return
 				}
-				writeReplayedResponse(w, existing)
+				writeReplayedResponse(r.Context(), w, existing)
 				return
 			}
 
@@ -281,7 +460,12 @@ func IdempotencyMiddleware(store IdempotencyStore, cfg IdempotencyConfig) func(h
 				defer cancel()
 
 				if err := store.Delete(cleanupCtx, redisKey); err != nil {
-					log.Printf("failed to delete idempotency key %s after panic: %v", redisKey, err)
+					loggerFromContext(cleanupCtx).ErrorContext(
+						cleanupCtx,
+						"failed to delete idempotency key after panic",
+						slog.String("redis_key", redisKey),
+						slog.Any("err", err),
+					)
 				}
 			}()
 
@@ -297,7 +481,12 @@ func IdempotencyMiddleware(store IdempotencyStore, cfg IdempotencyConfig) func(h
 
 			if shouldDelete {
 				if err := store.Delete(opCtx, redisKey); err != nil {
-					log.Printf("failed to delete idempotency key %s: %v", redisKey, err)
+					loggerFromContext(opCtx).ErrorContext(
+						opCtx,
+						"failed to delete idempotency key",
+						slog.String("redis_key", redisKey),
+						slog.Any("err", err),
+					)
 				}
 				finalized = true
 				return
@@ -309,23 +498,16 @@ func IdempotencyMiddleware(store IdempotencyStore, cfg IdempotencyConfig) func(h
 				ResponseBody: rec.body.String(),
 			}
 			if err := store.Complete(opCtx, redisKey, record, completedTTL); err != nil {
-				log.Printf("failed to complete idempotency key %s: %v", redisKey, err)
+				loggerFromContext(opCtx).ErrorContext(
+					opCtx,
+					"failed to complete idempotency key",
+					slog.String("redis_key", redisKey),
+					slog.Any("err", err),
+				)
 			}
 			finalized = true
 		})
 	}
-}
-
-func isValidIdempotencyKey(key string) bool {
-	if len(key) == 0 || len(key) > maxIdempotencyKeyLength {
-		return false
-	}
-	for i := 0; i < len(key); i++ {
-		if key[i] < 0x21 || key[i] > 0x7e {
-			return false
-		}
-	}
-	return true
 }
 
 func hashRequest(method, path string, body []byte) string {
@@ -338,7 +520,7 @@ func hashRequest(method, path string, body []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func writeReplayedResponse(w http.ResponseWriter, record *entity.IdempotencyRecord) {
+func writeReplayedResponse(ctx context.Context, w http.ResponseWriter, record *entity.IdempotencyRecord) {
 	statusCode := record.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusOK
@@ -353,6 +535,6 @@ func writeReplayedResponse(w http.ResponseWriter, record *entity.IdempotencyReco
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(statusCode)
 	if _, err := w.Write([]byte(record.ResponseBody)); err != nil {
-		log.Printf("failed to write replayed idempotency response: %v", err)
+		loggerFromContext(ctx).WarnContext(ctx, "failed to write replayed idempotency response", slog.Any("err", err))
 	}
 }

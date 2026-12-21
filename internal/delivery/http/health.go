@@ -3,7 +3,7 @@ package httpdelivery
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -92,19 +92,19 @@ func (h *HealthHandler) Check(w http.ResponseWriter, r *http.Request) {
 	httpStatus := http.StatusOK
 
 	if pgErr != nil {
-		log.Printf("health check failed for postgres: %v", pgErr)
+		loggerFromContext(ctx).ErrorContext(ctx, "health check failed", slog.String("dependency", "postgres"), slog.Any("err", pgErr))
 		deps.Postgres = "unavailable"
 		status = "degraded"
 		httpStatus = http.StatusServiceUnavailable
 	}
 	if redisErr != nil {
-		log.Printf("health check failed for redis: %v", redisErr)
+		loggerFromContext(ctx).ErrorContext(ctx, "health check failed", slog.String("dependency", "redis"), slog.Any("err", redisErr))
 		deps.Redis = "unavailable"
 		status = "degraded"
 		httpStatus = http.StatusServiceUnavailable
 	}
 
-	writeJSON(w, httpStatus, healthResponse{
+	writeJSON(ctx, w, httpStatus, healthResponse{
 		Status:       status,
 		Dependencies: deps,
 	})

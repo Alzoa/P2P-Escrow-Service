@@ -4,7 +4,7 @@ import (
 	"context"
 	"escrow-service/internal/entity"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -36,6 +36,7 @@ type DealUsecase struct {
 	tx      TxManager
 	locker  Locker
 	lockTTL time.Duration
+	logger  *slog.Logger
 }
 
 func NewDealUsecase(
@@ -43,13 +44,20 @@ func NewDealUsecase(
 	wallet DealWalletRepository,
 	tx TxManager,
 	locker Locker,
-	lockTTL time.Duration) *DealUsecase {
+	lockTTL time.Duration,
+	logger *slog.Logger,
+) *DealUsecase {
+	if logger == nil {
+		logger = slog.Default()
+	}
+
 	return &DealUsecase{
 		deals:   deal,
 		wallets: wallet,
 		tx:      tx,
 		locker:  locker,
 		lockTTL: lockTTL,
+		logger:  logger,
 	}
 }
 
@@ -145,7 +153,13 @@ func (u *DealUsecase) withDealLock(ctx context.Context, dealID int64, fn func() 
 		defer cancel()
 
 		if err := u.locker.Release(releaseCtx, key, token); err != nil {
-			log.Printf("failed to release lock %s: %v", key, err)
+			u.logger.WarnContext(
+				releaseCtx,
+				"failed to release deal lock",
+				slog.Int64("deal_id", dealID),
+				slog.String("lock_key", key),
+				slog.Any("err", err),
+			)
 		}
 	}()
 

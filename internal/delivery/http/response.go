@@ -9,7 +9,7 @@ import (
 	"escrow-service/pkg/authenticator"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -53,7 +53,7 @@ type errorResponse struct {
 	Error errorBody `json:"error"`
 }
 
-func writeJSON(w http.ResponseWriter, status int, data any) {
+func writeJSON(ctx context.Context, w http.ResponseWriter, status int, data any) {
 	if status == http.StatusNoContent || data == nil {
 		w.WriteHeader(status)
 		return
@@ -61,11 +61,11 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 
 	payload, err := json.Marshal(data)
 	if err != nil {
-		log.Printf("failed to marshal JSON response: %v", err)
+		loggerFromContext(ctx).ErrorContext(ctx, "failed to marshal JSON response", slog.Any("err", err))
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusInternalServerError)
 		if _, writeErr := w.Write([]byte(`{"error":{"code":"INTERNAL_ERROR","message":"internal server error"}}`)); writeErr != nil {
-			log.Printf("failed to write fallback error response: %v", writeErr)
+			loggerFromContext(ctx).WarnContext(ctx, "failed to write fallback error response", slog.Any("err", writeErr))
 		}
 		return
 	}
@@ -73,7 +73,7 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	if _, err := w.Write(payload); err != nil {
-		log.Printf("failed to write JSON response: %v", err)
+		loggerFromContext(ctx).WarnContext(ctx, "failed to write JSON response", slog.Any("err", err))
 	}
 }
 
@@ -209,8 +209,8 @@ func classifyTrailingDecodeError(err error) error {
 	}
 }
 
-func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, errorResponse{
+func writeError(ctx context.Context, w http.ResponseWriter, status int, code, message string) {
+	writeJSON(ctx, w, status, errorResponse{
 		Error: errorBody{
 			Code:    code,
 			Message: message,
@@ -218,7 +218,7 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 	})
 }
 
-func handleError(w http.ResponseWriter, err error) {
+func handleError(ctx context.Context, w http.ResponseWriter, err error) {
 	if err == nil {
 		return
 	}
@@ -229,55 +229,55 @@ func handleError(w http.ResponseWriter, err error) {
 	case errors.Is(err, context.Canceled):
 		return
 	case errors.Is(err, errRequestTimeout):
-		log.Printf("request read timeout: %v", err)
+		loggerFromContext(ctx).WarnContext(ctx, "request read timeout", slog.Any("err", err))
 		markTransientError(w)
-		writeError(w, http.StatusRequestTimeout, "REQUEST_TIMEOUT", "request read timeout")
+		writeError(ctx, w, http.StatusRequestTimeout, "REQUEST_TIMEOUT", "request read timeout")
 	case errors.Is(err, errBodyTooLarge):
-		writeError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body too large")
+		writeError(ctx, w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body too large")
 	case errors.As(err, &jsonErr):
 		if jsonErr.logDetail && jsonErr.err != nil {
-			log.Printf("invalid JSON payload: %v", jsonErr.err)
+			loggerFromContext(ctx).WarnContext(ctx, "invalid JSON payload", slog.Any("err", jsonErr.err))
 		}
-		writeError(w, http.StatusBadRequest, "INVALID_JSON", jsonErr.msg)
+		writeError(ctx, w, http.StatusBadRequest, "INVALID_JSON", jsonErr.msg)
 	case errors.Is(err, errInvalidJSON):
-		writeError(w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
+		writeError(ctx, w, http.StatusBadRequest, "INVALID_JSON", "invalid JSON request body")
 	case errors.Is(err, entity.ErrInvalidInput):
-		writeError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid input")
+		writeError(ctx, w, http.StatusBadRequest, "INVALID_INPUT", "invalid input")
 	case errors.Is(err, entity.ErrSelfDeal):
-		writeError(w, http.StatusBadRequest, "SELF_DEAL", "cannot create a deal with yourself")
+		writeError(ctx, w, http.StatusBadRequest, "SELF_DEAL", "cannot create a deal with yourself")
 	case errors.Is(err, entity.ErrInvalidLogin):
-		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid email or password")
+		writeError(ctx, w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid email or password")
 	case errors.Is(err, authenticator.ErrExpiredToken):
-		writeError(w, http.StatusUnauthorized, "TOKEN_EXPIRED", "token has expired")
+		writeError(ctx, w, http.StatusUnauthorized, "TOKEN_EXPIRED", "token has expired")
 	case errors.Is(err, authenticator.ErrInvalidToken),
 		errors.Is(err, authenticator.ErrInvalidMethod),
 		errors.Is(err, entity.ErrInvalidTokenType),
 		errors.Is(err, entity.ErrTokenRevoked):
-		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid or revoked token")
+		writeError(ctx, w, http.StatusUnauthorized, "UNAUTHORIZED", "invalid or revoked token")
 	case errors.Is(err, entity.ErrAccessDenied):
-		writeError(w, http.StatusForbidden, "ACCESS_DENIED", "access denied")
+		writeError(ctx, w, http.StatusForbidden, "ACCESS_DENIED", "access denied")
 	case errors.Is(err, entity.ErrUserNotFound):
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "user not found")
+		writeError(ctx, w, http.StatusNotFound, "NOT_FOUND", "user not found")
 	case errors.Is(err, entity.ErrWalletNotFound):
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "wallet not found")
+		writeError(ctx, w, http.StatusNotFound, "NOT_FOUND", "wallet not found")
 	case errors.Is(err, entity.ErrDealNotFound):
-		writeError(w, http.StatusNotFound, "NOT_FOUND", "deal not found")
+		writeError(ctx, w, http.StatusNotFound, "NOT_FOUND", "deal not found")
 	case errors.Is(err, entity.ErrUserAlreadyExists):
-		writeError(w, http.StatusConflict, "USER_ALREADY_EXISTS", "user already exists")
+		writeError(ctx, w, http.StatusConflict, "USER_ALREADY_EXISTS", "user already exists")
 	case errors.Is(err, entity.ErrInvalidDealStatus):
-		writeError(w, http.StatusConflict, "INVALID_DEAL_STATUS", "invalid deal status for this operation")
+		writeError(ctx, w, http.StatusConflict, "INVALID_DEAL_STATUS", "invalid deal status for this operation")
 	case errors.Is(err, entity.ErrResourceLocked):
 		markTransientError(w)
-		writeError(w, http.StatusConflict, "RESOURCE_LOCKED", "resource is currently locked")
+		writeError(ctx, w, http.StatusConflict, "RESOURCE_LOCKED", "resource is currently locked")
 	case errors.Is(err, entity.ErrIdempotencyInProgress):
 		markTransientError(w)
-		writeError(w, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "request is already in progress")
+		writeError(ctx, w, http.StatusConflict, "IDEMPOTENCY_IN_PROGRESS", "request is already in progress")
 	case errors.Is(err, entity.ErrInsufficientFunds):
-		writeError(w, http.StatusUnprocessableEntity, "INSUFFICIENT_FUNDS", "insufficient funds")
+		writeError(ctx, w, http.StatusUnprocessableEntity, "INSUFFICIENT_FUNDS", "insufficient funds")
 	case errors.Is(err, entity.ErrIdempotencyMismatch):
-		writeError(w, http.StatusUnprocessableEntity, "IDEMPOTENCY_MISMATCH", "idempotency key reused with different request")
+		writeError(ctx, w, http.StatusUnprocessableEntity, "IDEMPOTENCY_MISMATCH", "idempotency key reused with different request")
 	default:
-		log.Printf("internal server error: %v", err)
-		writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
+		loggerFromContext(ctx).ErrorContext(ctx, "internal server error", slog.Any("err", err))
+		writeError(ctx, w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
 	}
 }
