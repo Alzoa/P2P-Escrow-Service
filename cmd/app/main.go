@@ -44,12 +44,13 @@ func main() {
 	costHash := hasher.NewHasher(0)
 	redisLocker := redisrepo.NewLocker(redisClient)
 	idempotencyStore := redisrepo.NewIdempotencyStore(redisClient)
+	refreshTokenStore := redisrepo.NewRefreshTokenStore(redisClient)
 	tokenManager, err := authenticator.NewTokenManager(cfg.JWT.JWTKey, cfg.JWT.AccessTTL, cfg.JWT.RefreshTTL)
 	if err != nil {
 		log.Fatalf("not create tokenManager: %v", err)
 	}
 
-	_ = usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager)
+	_ = usecase.NewAuthUsecase(userRepo, walletRepo, txManager, costHash, tokenManager, refreshTokenStore)
 
 	_ = usecase.NewDealUsecase(dealRepo, walletRepo, txManager, redisLocker, 5*time.Second)
 

@@ -17,4 +17,5 @@ var (
 	ErrResourceLocked        = errors.New("resource locked")
 	ErrIdempotencyInProgress = errors.New("idempotency in progress")
 	ErrIdempotencyMismatch   = errors.New("idempotency mismatch")
+	ErrTokenRevoked          = errors.New("token revoked")
 )

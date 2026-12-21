@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/mail"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/shopspring/decimal"
@@ -35,16 +36,24 @@ type PasswordHasher interface {
 
 type TokenManager interface {
 	GenerateAccessToken(userID int64) (string, error)
-	GenerateRefreshToken(userID int64) (string, error)
+	GenerateRefreshToken(userID int64) (token string, jti string, err error)
 	ParseToken(strToken string) (*authenticator.Claims, error)
+	RefreshTTL() time.Duration
+}
+
+type RefreshTokenStore interface {
+	Save(ctx context.Context, jti string, userID int64, ttl time.Duration) error
+	Consume(ctx context.Context, jti string) (int64, error)
+	Delete(ctx context.Context, jti string) error
 }
 
 type AuthUsecase struct {
-	users   UserRepository
-	wallets WalletRepository
-	tx      TxManager
-	hasher  PasswordHasher
-	tokens  TokenManager
+	users         UserRepository
+	wallets       WalletRepository
+	tx            TxManager
+	hasher        PasswordHasher
+	tokens        TokenManager
+	refreshTokens RefreshTokenStore
 }
 
 func NewAuthUsecase(
@@ -53,13 +62,15 @@ func NewAuthUsecase(
 	tx TxManager,
 	hasher PasswordHasher,
 	tokens TokenManager,
+	refreshTokens RefreshTokenStore,
 ) *AuthUsecase {
 	return &AuthUsecase{
-		users:   users,
-		wallets: wallets,
-		tx:      tx,
-		hasher:  hasher,
-		tokens:  tokens,
+		users:         users,
+		wallets:       wallets,
+		tx:            tx,
+		hasher:        hasher,
+		tokens:        tokens,
+		refreshTokens: refreshTokens,
 	}
 }
 
@@ -139,13 +150,20 @@ func (u *AuthUsecase) Register(ctx context.Context, reg RegisterInput) (*AuthOut
 			return nil, fmt.Errorf("transaction failed: %w", err)
 	}
 
+	return u.issueTokens(ctx, user)
+}
+
+func (u *AuthUsecase) issueTokens(ctx context.Context, user *entity.User) (*AuthOutput, error) {
 	accessToken, err := u.tokens.GenerateAccessToken(user.ID)
 	if err != nil {
 		return nil, fmt.Errorf("generate access token failed: %w", err)
 	}
-	refreshToken, err := u.tokens.GenerateRefreshToken(user.ID)
+	refreshToken, jti, err := u.tokens.GenerateRefreshToken(user.ID)
 	if err != nil {
 		return nil, fmt.Errorf("generate refresh token failed: %w", err)
+	}
+	if err := u.refreshTokens.Save(ctx, jti, user.ID, u.tokens.RefreshTTL()); err != nil {
+		return nil, fmt.Errorf("save refresh token failed: %w", err)
 	}
 
 	return &AuthOutput{
@@ -179,20 +197,7 @@ func (u *AuthUsecase) Login(ctx context.Context, input LoginInput) (*AuthOutput,
 		return nil, fmt.Errorf("password check: %w", err)
 	}
 
-	accessToken, err := u.tokens.GenerateAccessToken(user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("generate access token failed: %w", err)
-	}
-	refreshToken, err := u.tokens.GenerateRefreshToken(user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("generate refresh token failed: %w", err)
-	}
-
-	return &AuthOutput{
-		User:         user,
-		AccessToken:  accessToken,
-		RefreshToken: refreshToken,
-	}, nil
+	return u.issueTokens(ctx, user)
 }
 
 func (u *AuthUsecase) Refresh(ctx context.Context, refreshToken string) (*AuthOutput, error) {
@@ -208,24 +213,49 @@ func (u *AuthUsecase) Refresh(ctx context.Context, refreshToken string) (*AuthOu
 	if claims.Type != authenticator.TokenTypeRefresh {
 		return nil, entity.ErrInvalidTokenType
 	}
+	if claims.ID == "" {
+		return nil, authenticator.ErrInvalidToken
+	}
 
 	user, err := u.users.GetByID(ctx, claims.UserID)
 	if err != nil {
 		return nil, fmt.Errorf("err get by id: %w", err)
 	}
 
-	accessToken, err := u.tokens.GenerateAccessToken(user.ID)
+	storedUserID, err := u.refreshTokens.Consume(ctx, claims.ID)
 	if err != nil {
-		return nil, fmt.Errorf("generate access token failed: %w", err)
+		return nil, fmt.Errorf("consume refresh token failed: %w", err)
 	}
-	refreshTokenNew, err := u.tokens.GenerateRefreshToken(user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("generate refresh token failed: %w", err)
+	if storedUserID != user.ID {
+		return nil, entity.ErrTokenRevoked
 	}
 
-	return &AuthOutput{
-		User:         user,
-		AccessToken:  accessToken,
-		RefreshToken: refreshTokenNew,
-	}, nil
+	return u.issueTokens(ctx, user)
+}
+
+func (u *AuthUsecase) Logout(ctx context.Context, refreshToken string) error {
+	refreshToken = strings.TrimSpace(refreshToken)
+	if refreshToken == "" {
+		return entity.ErrInvalidInput
+	}
+
+	claims, err := u.tokens.ParseToken(refreshToken)
+	if err != nil {
+		if errors.Is(err, authenticator.ErrExpiredToken) {
+			return nil
+		}
+		return fmt.Errorf("err token: %w", err)
+	}
+	if claims.Type != authenticator.TokenTypeRefresh {
+		return entity.ErrInvalidTokenType
+	}
+	if claims.ID == "" {
+		return authenticator.ErrInvalidToken
+	}
+
+	if err := u.refreshTokens.Delete(ctx, claims.ID); err != nil {
+		return fmt.Errorf("delete refresh token failed: %w", err)
+	}
+
+	return nil
 }
